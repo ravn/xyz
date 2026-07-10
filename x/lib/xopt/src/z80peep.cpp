@@ -17,6 +17,7 @@
 #include "xopt/z80peep.h"
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <sstream>
@@ -148,6 +149,18 @@ static bool parse_ix_ref(const std::string &s, int &offset) {
     if (paren == std::string::npos || paren == 0) return false;
     try { offset = std::stoi(s.substr(0, paren)); return true; }
     catch (...) { return false; }
+}
+
+// Parse an IY-relative operand like "-6(iy)" or "4(iy)".
+static bool parse_iy_ref(const std::string &s, int &offset) {
+    size_t paren = s.find("(iy)");
+    if (paren == std::string::npos || paren == 0) return false;
+    try { offset = std::stoi(s.substr(0, paren)); return true; }
+    catch (...) { return false; }
+}
+
+static bool parse_ixiy_ref(const std::string &s, int &offset) {
+    return parse_ix_ref(s, offset) || parse_iy_ref(s, offset);
 }
 
 struct asm_pattern_line {
@@ -538,6 +551,34 @@ static bool line_preserves_pair_and_sp(const asm_line &line,
     return !operand_mentions_pair_or_bytes(line.operands, pair, lo, hi);
 }
 
+static bool line_preserves_pair_value(const asm_line &line,
+                                      const std::string &pair,
+                                      char lo,
+                                      char hi) {
+    if (!line.label.empty())
+        return false;
+    if (line.mnemonic.empty())
+        return false;
+    if (is_section_directive(line))
+        return false;
+
+    const std::string &m = line.mnemonic;
+    if (m == "call" || m == "ret" || m == "reti" || m == "retn" ||
+        m == "rst" || m == "jp" || m == "jr" || m == "djnz" ||
+        m == "ex" || m == "exx" ||
+        m == "ldi" || m == "ldir" || m == "ldd" || m == "lddr" ||
+        m == "cpi" || m == "cpir" || m == "cpd" || m == "cpdr") {
+        return false;
+    }
+
+    if ((m == "push" || m == "pop") &&
+        !operand_mentions_pair_or_bytes(line.operands, pair, lo, hi)) {
+        return true;
+    }
+
+    return !operand_mentions_pair_or_bytes(line.operands, pair, lo, hi);
+}
+
 static int count_csv_items(const std::string &ops) {
     if (trim(ops).empty())
         return 0;
@@ -555,138 +596,8 @@ static bool is_section_directive(const asm_line &line) {
            line.mnemonic == ".module";
 }
 
-static bool is_code_section_directive(const asm_line &line,
-                                      std::string &section_name) {
-    if (line.mnemonic == ".text") {
-        section_name = "";
-        return true;
-    }
-    if (line.mnemonic != ".area" && line.mnemonic != ".section")
-        return false;
-
-    const std::string ops = trim(line.operands);
-    const std::string lower = lower_copy(ops);
-    if (lower.find("code") == std::string::npos &&
-        lower.find("text") == std::string::npos) {
-        return false;
-    }
-    section_name = ops.empty() ? "_CODE" : ops;
-    return true;
-}
-
-static bool is_data_section_directive(const asm_line &line) {
-    if (line.mnemonic == ".data")
-        return true;
-    if (line.mnemonic != ".area" && line.mnemonic != ".section")
-        return false;
-    const std::string lower = lower_copy(trim(line.operands));
-    return lower.find("data") != std::string::npos ||
-           lower.find("bss") != std::string::npos;
-}
-
 static bool is_spaghetti_helper_label(const asm_line &line) {
     return line.label.rfind("__xopt_spaghetti_", 0) == 0;
-}
-
-static bool spaghetti_candidate_instruction(const asm_line &line) {
-    if (!line.label.empty() || line.mnemonic.empty() || line.is_comment)
-        return false;
-    if (is_section_directive(line) || line.mnemonic[0] == '.')
-        return false;
-
-    const std::string &m = line.mnemonic;
-    if (m == "call" || m == "ret" || m == "reti" || m == "retn" ||
-        m == "rst" || m == "jp" || m == "jr" || m == "djnz" ||
-        m == "push" || m == "pop" || m == "halt" || m == "di" ||
-        m == "ei" || m == "exx" || m == "ldi" || m == "ldir" ||
-        m == "ldd" || m == "lddr" || m == "cpi" || m == "cpir" ||
-        m == "cpd" || m == "cpdr") {
-        return false;
-    }
-    if (m == "ex" && lower_copy(trim(line.operands)).find("(sp)") != std::string::npos)
-        return false;
-    return !operand_has_token(lower_copy(line.operands), "sp");
-}
-
-static bool spaghetti_shift_train_instruction(const asm_line &line) {
-    const std::string &m = line.mnemonic;
-    if (m == "rl" || m == "rr" || m == "sla" || m == "sra" ||
-        m == "srl" || m == "rlc" || m == "rrc" || m == "rla" ||
-        m == "rra" || m == "rlca" || m == "rrca") {
-        return true;
-    }
-    return m == "add" && lower_copy(trim(line.operands)) == "hl,hl";
-}
-
-static std::string spaghetti_key_line(const asm_line &line) {
-    return line.mnemonic + "\t" + trim(line.operands);
-}
-
-static long spaghetti_estimated_bytes(const asm_line &line) {
-    const std::string m = line.mnemonic;
-    const std::string ops = lower_copy(trim(line.operands));
-    if (m.empty())
-        return 0;
-    if (m == "nop" || m == "daa" || m == "cpl" || m == "scf" ||
-        m == "ccf" || m == "rla" || m == "rra" || m == "rlca" ||
-        m == "rrca" || m == "exx") {
-        return 1;
-    }
-    if (m == "ld") {
-        std::string dst, src;
-        if (!split_ld(ops, dst, src))
-            return 3;
-        dst = trim(dst);
-        src = trim(src);
-        if (is_reg8(dst) && is_reg8(src))
-            return 1;
-        if (is_reg8(dst) && is_immediate_operand(src))
-            return 2;
-        if (is_reg16(dst) && is_immediate_operand(src))
-            return 3;
-        if ((is_reg8(dst) && uses_hl_indirect(src)) ||
-            (uses_hl_indirect(dst) && is_reg8(src)))
-            return 1;
-        if (uses_hl_indirect(dst) && is_immediate_operand(src))
-            return 2;
-        if (uses_ixiy_disp(dst) || uses_ixiy_disp(src))
-            return 3;
-        if (uses_abs_indirect(dst) || uses_abs_indirect(src))
-            return 3;
-        return 2;
-    }
-    if (m == "inc" || m == "dec") {
-        if (uses_ixiy_disp(ops))
-            return 3;
-        return 1;
-    }
-    if (m == "add" || m == "adc" || m == "sbc") {
-        std::string dst, src;
-        if (split_ld(ops, dst, src)) {
-            dst = trim(dst);
-            src = trim(src);
-            if ((dst == "hl" || dst == "ix" || dst == "iy") && is_reg16(src))
-                return 1;
-            if (is_immediate_operand(src))
-                return 2;
-            if (uses_ixiy_disp(src))
-                return 3;
-        }
-        return 1;
-    }
-    if (m == "sub" || m == "and" || m == "or" || m == "xor" || m == "cp") {
-        if (is_immediate_operand(ops))
-            return 2;
-        if (uses_ixiy_disp(ops))
-            return 3;
-        return 1;
-    }
-    if (m == "rl" || m == "rr" || m == "sla" || m == "sra" ||
-        m == "srl" || m == "rlc" || m == "rrc" || m == "bit" ||
-        m == "set" || m == "res") {
-        return uses_ixiy_disp(ops) ? 4 : 2;
-    }
-    return 3;
 }
 
 static bool is_or_a_self(const asm_line &line) {
@@ -730,6 +641,13 @@ static bool parse_bit_reg_operands(const std::string &ops,
 static bool is_plain_8bit_reg(const std::string &reg) {
     return reg == "a" || reg == "b" || reg == "c" || reg == "d" ||
            reg == "e" || reg == "h" || reg == "l";
+}
+
+static bool bit_operand_supported(const std::string &operand) {
+    const std::string op = lower_copy(trim(operand));
+    int ignored = 0;
+    return is_plain_8bit_reg(op) || parse_ixiy_ref(op, ignored) ||
+           op == "(hl)";
 }
 
 static bool is_pure_register_load_source(const std::string &operand) {
@@ -813,6 +731,34 @@ static bool overwrites_hl_after_short_preserving_span(
     return false;
 }
 
+static bool straightline_overwrites_hl_before_read_allowing_sp(
+        const std::vector<asm_line> &lines,
+        size_t start,
+        size_t budget = 32) {
+    const size_t end = std::min(lines.size(), start + budget);
+    for (size_t k = start; k < end; ++k) {
+        const asm_line &line = lines[k];
+        if (!line.label.empty() || line.mnemonic.empty() ||
+            is_section_directive(line)) {
+            return false;
+        }
+        if (overwrites_hl_without_reading_it(lines, k))
+            return true;
+
+        const std::string &m = line.mnemonic;
+        if (m == "call" || m == "ret" || m == "reti" || m == "retn" ||
+            m == "rst" || m == "jp" || m == "jr" || m == "djnz" ||
+            m == "ex" || m == "exx" ||
+            m == "ldi" || m == "ldir" || m == "ldd" || m == "lddr" ||
+            m == "cpi" || m == "cpir" || m == "cpd" || m == "cpdr") {
+            return false;
+        }
+        if (operand_mentions_pair_or_bytes(line.operands, "hl", 'l', 'h'))
+            return false;
+    }
+    return false;
+}
+
 static bool split_conditional_branch_target(const asm_line &line,
                                             std::string &cc,
                                             std::string &target) {
@@ -852,7 +798,8 @@ static bool path_overwrites_pair_before_read(
         char lo,
         char hi,
         size_t budget,
-        std::unordered_set<size_t> &active) {
+        std::unordered_set<size_t> &active,
+        bool call_clobbers_pair = false) {
     if (start >= lines.size() || budget == 0)
         return false;
     if (!active.insert(start).second)
@@ -869,6 +816,11 @@ static bool path_overwrites_pair_before_read(
             continue;
         if (overwrites_pair_without_reading_it(lines, k, pair, lo, hi))
             return finish(true);
+        if (call_clobbers_pair &&
+            pair == "bc" &&
+            line.mnemonic == "call") {
+            return finish(true);
+        }
 
         if (pair == "bc") {
             if (line.mnemonic == "ret" && trim(line.operands).empty())
@@ -894,10 +846,12 @@ static bool path_overwrites_pair_before_read(
                 return finish(false);
             const bool taken =
                 path_overwrites_pair_before_read(lines, target_idx, pair, lo, hi,
-                                                 budget, active);
+                                                 budget, active,
+                                                 call_clobbers_pair);
             const bool fallthrough =
                 path_overwrites_pair_before_read(lines, k + 1, pair, lo, hi,
-                                                 budget, active);
+                                                 budget, active,
+                                                 call_clobbers_pair);
             return finish(taken && fallthrough);
         }
 
@@ -906,7 +860,8 @@ static bool path_overwrites_pair_before_read(
             if (target_idx == lines.size())
                 return finish(false);
             return finish(path_overwrites_pair_before_read(
-                lines, target_idx, pair, lo, hi, budget, active));
+                lines, target_idx, pair, lo, hi, budget, active,
+                call_clobbers_pair));
         }
 
         if (!line_preserves_pair_and_sp(line, pair, lo, hi))
@@ -925,6 +880,14 @@ static bool path_overwrites_pair_before_read(
     std::unordered_set<size_t> active;
     return path_overwrites_pair_before_read(
         lines, start, pair, lo, hi, 64, active);
+}
+
+static bool path_overwrites_bc_before_read_or_call(
+        const std::vector<asm_line> &lines,
+        size_t start) {
+    std::unordered_set<size_t> active;
+    return path_overwrites_pair_before_read(
+        lines, start, "bc", 'c', 'b', 64, active, true);
 }
 
 static bool path_overwrites_hl_before_read(
@@ -1037,6 +1000,100 @@ static bool line_is_control_flow_boundary(const asm_line &line) {
            m == "exx";
 }
 
+static bool bc_dead_before_read_or_ret(
+        const std::vector<asm_line> &lines,
+        size_t start,
+        size_t budget,
+        std::unordered_set<size_t> &active) {
+    if (start >= lines.size() || budget == 0)
+        return false;
+    if (!active.insert(start).second)
+        return false;
+
+    auto finish = [&](bool result) {
+        active.erase(start);
+        return result;
+    };
+
+    for (size_t k = start; k < lines.size() && budget > 0; ++k, --budget) {
+        const auto &line = lines[k];
+        if (line.mnemonic.empty())
+            continue;
+        if (overwrites_pair_without_reading_it(lines, k, "bc", 'c', 'b') ||
+            line.mnemonic == "call" ||
+            (line.mnemonic == "ret" && trim(line.operands).empty())) {
+            return finish(true);
+        }
+        if (line_overwrites_b_without_reading_it(line) ||
+            line_overwrites_c_without_reading_it(line)) {
+            continue;
+        }
+
+        std::string cc;
+        std::string target;
+        if (split_conditional_branch_target(line, cc, target)) {
+            const size_t target_idx = find_label_index(lines, target);
+            if (target_idx == lines.size())
+                return finish(false);
+            const bool taken = bc_dead_before_read_or_ret(
+                lines, target_idx, budget, active);
+            const bool fallthrough = bc_dead_before_read_or_ret(
+                lines, k + 1, budget, active);
+            return finish(taken && fallthrough);
+        }
+
+        if (parse_unconditional_jump(line, target)) {
+            const size_t target_idx = find_label_index(lines, target);
+            if (target_idx == lines.size())
+                return finish(false);
+            return finish(bc_dead_before_read_or_ret(
+                lines, target_idx, budget, active));
+        }
+
+        if (line_reads_b_or_bc(line) || line_reads_c_or_bc(line) ||
+            line_touches_byte_or_pair(line, 'b', "bc") ||
+            line_touches_byte_or_pair(line, 'c', "bc") ||
+            line_is_control_flow_boundary(line)) {
+            return finish(false);
+        }
+    }
+
+    return finish(false);
+}
+
+static bool bc_dead_before_read_or_ret(
+        const std::vector<asm_line> &lines,
+        size_t start) {
+    std::unordered_set<size_t> active;
+    return bc_dead_before_read_or_ret(lines, start, 64, active);
+}
+
+static bool bc_overwritten_or_call_before_read_allowing_unrelated(
+        const std::vector<asm_line> &lines,
+        size_t start,
+        size_t budget = 18) {
+    const size_t end = std::min(lines.size(), start + budget);
+    for (size_t k = start; k < end; ++k) {
+        const asm_line &line = lines[k];
+        if (line.mnemonic.empty())
+            continue;
+        if (overwrites_pair_without_reading_it(lines, k, "bc", 'c', 'b'))
+            return true;
+        if (line.mnemonic == "call")
+            return true;
+        if (!line.label.empty() || is_section_directive(line) ||
+            line_is_control_flow_boundary(line)) {
+            return false;
+        }
+        if (line_reads_b_or_bc(line) || line_reads_c_or_bc(line) ||
+            line_touches_byte_or_pair(line, 'b', "bc") ||
+            line_touches_byte_or_pair(line, 'c', "bc")) {
+            return false;
+        }
+    }
+    return false;
+}
+
 static bool b_overwritten_before_read(
         const std::vector<asm_line> &lines,
         size_t start) {
@@ -1071,6 +1128,67 @@ static bool c_overwritten_before_read(
             return false;
     }
     return false;
+}
+
+static bool c_overwritten_or_call_before_read(
+        const std::vector<asm_line> &lines,
+        size_t start,
+        size_t budget,
+        std::unordered_set<size_t> &active) {
+    if (start >= lines.size() || budget == 0)
+        return false;
+    if (!active.insert(start).second)
+        return false;
+
+    auto finish = [&](bool result) {
+        active.erase(start);
+        return result;
+    };
+
+    for (size_t k = start; k < lines.size() && budget > 0; ++k, --budget) {
+        const auto &line = lines[k];
+        if (line.mnemonic.empty())
+            continue;
+        if (line_overwrites_c_without_reading_it(line) ||
+            line.mnemonic == "call") {
+            return finish(true);
+        }
+
+        std::string cc;
+        std::string target;
+        if (split_conditional_branch_target(line, cc, target)) {
+            const size_t target_idx = find_label_index(lines, target);
+            if (target_idx == lines.size())
+                return finish(false);
+            const bool taken = c_overwritten_or_call_before_read(
+                lines, target_idx, budget, active);
+            const bool fallthrough = c_overwritten_or_call_before_read(
+                lines, k + 1, budget, active);
+            return finish(taken && fallthrough);
+        }
+
+        if (parse_unconditional_jump(line, target)) {
+            const size_t target_idx = find_label_index(lines, target);
+            if (target_idx == lines.size())
+                return finish(false);
+            return finish(c_overwritten_or_call_before_read(
+                lines, target_idx, budget, active));
+        }
+
+        if (line_is_control_flow_boundary(line) || line_reads_c_or_bc(line) ||
+            line_touches_byte_or_pair(line, 'c', "bc")) {
+            return finish(false);
+        }
+    }
+
+    return finish(false);
+}
+
+static bool c_overwritten_or_call_before_read(
+        const std::vector<asm_line> &lines,
+        size_t start) {
+    std::unordered_set<size_t> active;
+    return c_overwritten_or_call_before_read(lines, start, 64, active);
 }
 
 static bool label_has_other_control_references(
@@ -1143,6 +1261,8 @@ static const asm_line *next_instruction(const std::vector<asm_line> &lines,
                                         size_t &pos) {
     while (pos < lines.size()) {
         const asm_line &line = lines[pos++];
+        if (line.mnemonic == ".globl")
+            continue;
         if (!line.mnemonic.empty())
             return &line;
     }
@@ -1172,6 +1292,8 @@ static bool is_modern_return_tail(const std::vector<asm_line> &lines,
 
     std::string target;
     if (parse_unconditional_jump(*first, target)) {
+        if (target == "__sdcc_leave_ix" || target == "___sdcc_leave_ix")
+            return finish(true);
         const size_t target_idx = find_label_index(lines, target);
         if (target_idx == lines.size())
             return finish(false);
@@ -1191,11 +1313,27 @@ static bool is_modern_return_tail(const std::vector<asm_line> &lines,
             return finish(false);
         }
         const asm_line *pop_ix = next_instruction(lines, pos);
-        const asm_line *ret = next_instruction(lines, pos);
-        return finish(pop_ix && ret &&
-                      pop_ix->mnemonic == "pop" &&
-                      trim(pop_ix->operands) == "ix" &&
-                      is_plain_ret(*ret));
+        if (!pop_ix || pop_ix->mnemonic != "pop" ||
+            trim(pop_ix->operands) != "ix") {
+            return finish(false);
+        }
+        const asm_line *ret_or_callee = next_instruction(lines, pos);
+        if (!ret_or_callee)
+            return finish(false);
+        if (is_plain_ret(*ret_or_callee))
+            return finish(true);
+        if (ret_or_callee->mnemonic == "pop" &&
+            trim(ret_or_callee->operands) == "hl") {
+            const asm_line *tail = next_instruction(lines, pos);
+            while (tail && tail->mnemonic == "pop" &&
+                   trim(tail->operands) != "hl") {
+                tail = next_instruction(lines, pos);
+            }
+            return finish(tail &&
+                          tail->mnemonic == "jp" &&
+                          trim(tail->operands) == "(hl)");
+        }
+        return finish(false);
     }
 
     return finish(false);
@@ -1252,7 +1390,7 @@ static bool hl_dead_before_read_or_modern_return(
                 lines, target_idx, budget, active));
         }
 
-        if (!line_preserves_pair_and_sp(line, "hl", 'l', 'h'))
+        if (!line_preserves_pair_value(line, "hl", 'l', 'h'))
             return finish(false);
     }
 
@@ -1264,6 +1402,75 @@ static bool hl_dead_before_read_or_modern_return(
         size_t start) {
     std::unordered_set<size_t> active;
     return hl_dead_before_read_or_modern_return(lines, start, 64, active);
+}
+
+static bool pair_value_dead_or_call_or_modern_return_before_read(
+        const std::vector<asm_line> &lines,
+        size_t start,
+        const std::string &pair,
+        char lo,
+        char hi,
+        size_t budget,
+        std::unordered_set<size_t> &active) {
+    if (start >= lines.size() || budget == 0)
+        return false;
+    if (!active.insert(start).second)
+        return false;
+
+    auto finish = [&](bool result) {
+        active.erase(start);
+        return result;
+    };
+
+    for (size_t k = start; k < lines.size() && budget > 0; ++k, --budget) {
+        const auto &line = lines[k];
+        if (line.mnemonic.empty())
+            continue;
+        if (overwrites_pair_without_reading_it(lines, k, pair, lo, hi) ||
+            line.mnemonic == "call" || is_modern_return_tail(lines, k)) {
+            return finish(true);
+        }
+
+        std::string cc;
+        std::string target;
+        if (split_conditional_branch_target(line, cc, target)) {
+            const size_t target_idx = find_label_index(lines, target);
+            if (target_idx == lines.size())
+                return finish(false);
+            const bool taken =
+                pair_value_dead_or_call_or_modern_return_before_read(
+                    lines, target_idx, pair, lo, hi, budget, active);
+            const bool fallthrough =
+                pair_value_dead_or_call_or_modern_return_before_read(
+                    lines, k + 1, pair, lo, hi, budget, active);
+            return finish(taken && fallthrough);
+        }
+
+        if (parse_unconditional_jump(line, target)) {
+            const size_t target_idx = find_label_index(lines, target);
+            if (target_idx == lines.size())
+                return finish(false);
+            return finish(
+                pair_value_dead_or_call_or_modern_return_before_read(
+                    lines, target_idx, pair, lo, hi, budget, active));
+        }
+
+        if (!line_preserves_pair_value(line, pair, lo, hi))
+            return finish(false);
+    }
+
+    return finish(false);
+}
+
+static bool pair_value_dead_or_call_or_modern_return_before_read(
+        const std::vector<asm_line> &lines,
+        size_t start,
+        const std::string &pair,
+        char lo,
+        char hi) {
+    std::unordered_set<size_t> active;
+    return pair_value_dead_or_call_or_modern_return_before_read(
+        lines, start, pair, lo, hi, 64, active);
 }
 
 enum class pair_effect {
@@ -1400,6 +1607,306 @@ static bool in_sdcccall1_function(const std::vector<asm_line> &lines,
             return false;
     }
     return false;
+}
+
+static bool parse_frame_comment(const std::string &comment,
+                                int &locals,
+                                int &temp_frame) {
+    const std::string text = lower_copy(comment);
+    const size_t locals_pos = text.find("locals=");
+    const size_t temp_pos = text.find("temp_frame=");
+    if (locals_pos == std::string::npos || temp_pos == std::string::npos)
+        return false;
+
+    auto parse_after = [&](size_t pos, const char *key, int &out) {
+        pos += std::strlen(key);
+        if (pos >= text.size() ||
+            !std::isdigit(static_cast<unsigned char>(text[pos]))) {
+            return false;
+        }
+        int value = 0;
+        while (pos < text.size() &&
+               std::isdigit(static_cast<unsigned char>(text[pos]))) {
+            value = value * 10 + (text[pos] - '0');
+            ++pos;
+        }
+        out = value;
+        return true;
+    };
+
+    return parse_after(locals_pos, "locals=", locals) &&
+           parse_after(temp_pos, "temp_frame=", temp_frame);
+}
+
+static bool current_function_frame(const std::vector<asm_line> &lines,
+                                   size_t index,
+                                   int &locals,
+                                   int &temp_frame,
+                                   size_t &prologue_index) {
+    for (size_t scan = index + 1; scan > 0; --scan) {
+        const size_t k = scan - 1;
+        const asm_line &line = lines[k];
+        if (parse_frame_comment(line.comment, locals, temp_frame)) {
+            prologue_index = k;
+            return true;
+        }
+        if (is_section_directive(line))
+            return false;
+    }
+    return false;
+}
+
+static bool ix_offset_in_temp_frame(int offset, int locals, int temp_frame) {
+    if (offset >= 0 || temp_frame <= 0)
+        return false;
+    const int depth = -offset;
+    return depth > locals && depth <= locals + temp_frame;
+}
+
+static bool line_writes_ix_offset(const asm_line &line, int offset) {
+    if (line.mnemonic.empty())
+        return false;
+    if (line.mnemonic == "ld") {
+        std::string dst;
+        std::string src;
+        int dst_offset = 0;
+        return split_ld(line.operands, dst, src) &&
+               parse_ix_ref(trim(dst), dst_offset) &&
+               dst_offset == offset;
+    }
+    if (line.mnemonic == "inc" || line.mnemonic == "dec") {
+        int op_offset = 0;
+        return parse_ix_ref(trim(line.operands), op_offset) &&
+               op_offset == offset;
+    }
+    return false;
+}
+
+static size_t function_end_after_prologue(const std::vector<asm_line> &lines,
+                                          size_t prologue_index);
+
+static bool line_reads_ix_offset(const asm_line &line, int offset);
+static bool ix_slot_not_read_before_rewrite(const std::vector<asm_line> &lines,
+                                            size_t begin,
+                                            size_t end,
+                                            int offset);
+
+static bool match_const_hl_temp_pair_store(
+        const std::vector<asm_line> &lines,
+        size_t i,
+        int lo_offset,
+        std::string &immediate) {
+    if (i + 2 >= lines.size())
+        return false;
+    for (size_t k = 0; k < 3; ++k) {
+        if (!lines[i + k].label.empty())
+            return false;
+    }
+
+    std::string dst;
+    std::string src;
+    if (lines[i].mnemonic != "ld" ||
+        !split_ld(lines[i].operands, dst, src) ||
+        trim(dst) != "hl") {
+        return false;
+    }
+    src = trim(src);
+    if (!is_immediate_operand(src))
+        return false;
+
+    int store_lo = 0;
+    if (lines[i + 1].mnemonic != "ld" ||
+        !split_ld(lines[i + 1].operands, dst, immediate) ||
+        !parse_ix_ref(trim(dst), store_lo) ||
+        store_lo != lo_offset ||
+        trim(immediate) != "l") {
+        return false;
+    }
+
+    int store_hi = 0;
+    if (lines[i + 2].mnemonic != "ld" ||
+        !split_ld(lines[i + 2].operands, dst, immediate) ||
+        !parse_ix_ref(trim(dst), store_hi) ||
+        store_hi != lo_offset + 1 ||
+        trim(immediate) != "h") {
+        return false;
+    }
+
+    immediate = src;
+    return true;
+}
+
+static bool find_const_temp_word_before_use(
+        const std::vector<asm_line> &lines,
+        size_t prologue_index,
+        size_t use_index,
+        int lo_offset,
+        std::string &immediate) {
+    bool found = false;
+    bool found_before_use = false;
+    std::string found_immediate;
+
+    size_t end_index = lines.size();
+    for (size_t k = prologue_index + 1; k < lines.size(); ++k) {
+        int ignored_locals = 0;
+        int ignored_temp_frame = 0;
+        if (parse_frame_comment(lines[k].comment, ignored_locals,
+                                ignored_temp_frame)) {
+            end_index = k;
+            break;
+        }
+        if (is_section_directive(lines[k])) {
+            end_index = k;
+            break;
+        }
+    }
+
+    for (size_t k = prologue_index + 1; k < end_index; ++k) {
+        std::string candidate;
+        if (match_const_hl_temp_pair_store(lines, k, lo_offset, candidate)) {
+            if (found && candidate != found_immediate)
+                return false;
+            found = true;
+            if (k < use_index)
+                found_before_use = true;
+            found_immediate = candidate;
+            k += 2;
+            continue;
+        }
+
+        if (line_writes_ix_offset(lines[k], lo_offset) ||
+            line_writes_ix_offset(lines[k], lo_offset + 1)) {
+            return false;
+        }
+    }
+
+    if (!found_before_use)
+        return false;
+    immediate = found_immediate;
+    return true;
+}
+
+static bool match_frameaddr_hl_temp_pair_store(
+        const std::vector<asm_line> &lines,
+        size_t i,
+        int lo_offset,
+        int sp_ix_delta,
+        int &ix_offset) {
+    if (i + 3 >= lines.size())
+        return false;
+
+    std::string dst;
+    std::string src;
+    int immediate = 0;
+    if (!lines[i].label.empty() || !lines[i + 1].label.empty())
+        return false;
+    if (lines[i].mnemonic != "ld" ||
+        !split_ld(lines[i].operands, dst, src) ||
+        trim(dst) != "hl" ||
+        !parse_immediate_value(src, immediate)) {
+        return false;
+    }
+    if (lines[i + 1].mnemonic != "add" ||
+        !split_ld(lines[i + 1].operands, dst, src) ||
+        trim(dst) != "hl" || trim(src) != "sp") {
+        return false;
+    }
+
+    int adjust = 0;
+    size_t store_lo_idx = i + 2;
+    while (store_lo_idx < lines.size() &&
+           lines[store_lo_idx].label.empty() &&
+           (lines[store_lo_idx].mnemonic == "inc" ||
+            lines[store_lo_idx].mnemonic == "dec") &&
+           trim(lines[store_lo_idx].operands) == "hl") {
+        adjust += lines[store_lo_idx].mnemonic == "inc" ? 1 : -1;
+        if (adjust > 64 || adjust < -64)
+            return false;
+        ++store_lo_idx;
+    }
+    if (store_lo_idx + 1 >= lines.size())
+        return false;
+
+    std::string store_src;
+    int store_lo = 0;
+    if (lines[store_lo_idx].mnemonic != "ld" ||
+        !split_ld(lines[store_lo_idx].operands, dst, store_src) ||
+        !parse_ix_ref(trim(dst), store_lo) ||
+        store_lo != lo_offset ||
+        trim(store_src) != "l") {
+        return false;
+    }
+
+    int store_hi = 0;
+    if (lines[store_lo_idx + 1].mnemonic != "ld" ||
+        !split_ld(lines[store_lo_idx + 1].operands, dst, store_src) ||
+        !parse_ix_ref(trim(dst), store_hi) ||
+        store_hi != lo_offset + 1 ||
+        trim(store_src) != "h") {
+        return false;
+    }
+
+    ix_offset = immediate + sp_ix_delta + adjust;
+    return ix_offset >= -128 && ix_offset <= 127;
+}
+
+static bool find_frameaddr_temp_word_before_use(
+        const std::vector<asm_line> &lines,
+        size_t prologue_index,
+        size_t use_index,
+        int lo_offset,
+        int sp_ix_delta,
+        int &ix_offset) {
+    bool found = false;
+    bool found_before_use = false;
+    int found_offset = 0;
+
+    size_t end_index = lines.size();
+    for (size_t k = prologue_index + 1; k < lines.size(); ++k) {
+        int ignored_locals = 0;
+        int ignored_temp_frame = 0;
+        if (parse_frame_comment(lines[k].comment, ignored_locals,
+                                ignored_temp_frame) ||
+            is_section_directive(lines[k])) {
+            end_index = k;
+            break;
+        }
+    }
+
+    for (size_t k = prologue_index + 1; k < end_index; ++k) {
+        int candidate = 0;
+        if (match_frameaddr_hl_temp_pair_store(lines, k, lo_offset,
+                                               sp_ix_delta, candidate)) {
+            if (found && candidate != found_offset)
+                return false;
+            found = true;
+            if (k < use_index)
+                found_before_use = true;
+            found_offset = candidate;
+
+            // Skip over the matched variable-length materialization.
+            k += 2;
+            while (k < end_index &&
+                   (lines[k].mnemonic == "inc" ||
+                    lines[k].mnemonic == "dec") &&
+                   trim(lines[k].operands) == "hl") {
+                ++k;
+            }
+            if (k < end_index)
+                ++k;
+            continue;
+        }
+
+        if (line_writes_ix_offset(lines[k], lo_offset) ||
+            line_writes_ix_offset(lines[k], lo_offset + 1)) {
+            return false;
+        }
+    }
+
+    if (!found_before_use)
+        return false;
+    ix_offset = found_offset;
+    return true;
 }
 
 static bool parse_accumulator_immediate_alu(const asm_line &line,
@@ -1569,6 +2076,144 @@ static bool flags_overwritten_before_read_or_escape(
     return flags_overwritten_before_read_or_escape(lines, start, 64, active);
 }
 
+static bool flags_overwritten_or_de_return_before_read(
+        const std::vector<asm_line> &lines,
+        size_t start,
+        size_t budget,
+        std::unordered_set<size_t> &active) {
+    if (start >= lines.size() || budget == 0)
+        return false;
+    if (!active.insert(start).second)
+        return false;
+
+    auto finish = [&](bool result) {
+        active.erase(start);
+        return result;
+    };
+
+    auto next_instruction = [&](size_t &pos) -> const asm_line * {
+        while (pos < lines.size()) {
+            const asm_line &line = lines[pos++];
+            if (!line.mnemonic.empty())
+                return &line;
+        }
+        return nullptr;
+    };
+
+    auto source_reads_a = [](const std::string &src) {
+        return operand_has_token(src, "a") || operand_has_token(src, "af");
+    };
+
+    auto de_return_tail_from = [&](size_t pos) {
+        const asm_line *first = next_instruction(pos);
+        if (!first || first->mnemonic != "ld")
+            return false;
+
+        std::string dst;
+        std::string src;
+        if (!split_ld(first->operands, dst, src))
+            return false;
+        dst = trim(dst);
+        src = trim(src);
+        if (dst == "de") {
+            if (source_reads_a(src))
+                return false;
+            return is_modern_return_tail(lines, pos);
+        }
+        if (dst != "e" || source_reads_a(src))
+            return false;
+
+        const asm_line *second = next_instruction(pos);
+        if (!second || second->mnemonic != "ld")
+            return false;
+        if (!split_ld(second->operands, dst, src))
+            return false;
+        dst = trim(dst);
+        src = trim(src);
+        if (dst != "d" || source_reads_a(src))
+            return false;
+        return is_modern_return_tail(lines, pos);
+    };
+
+    for (size_t k = start; k < lines.size() && budget > 0; ++k, --budget) {
+        const auto &line = lines[k];
+        if (line.mnemonic.empty())
+            continue;
+        if (line_overwrites_flags_without_reading_carry(line))
+            return finish(true);
+        if (de_return_tail_from(k))
+            return finish(true);
+
+        std::string target;
+        if (parse_unconditional_jump(line, target)) {
+            const size_t target_idx = find_label_index(lines, target);
+            if (target_idx == lines.size())
+                return finish(false);
+            return finish(flags_overwritten_or_de_return_before_read(
+                lines, target_idx, budget, active));
+        }
+
+        if (line_may_read_flags_or_escape(line))
+            return finish(false);
+    }
+
+    return finish(false);
+}
+
+static bool flags_overwritten_or_de_return_before_read(
+        const std::vector<asm_line> &lines,
+        size_t start) {
+    std::unordered_set<size_t> active;
+    return flags_overwritten_or_de_return_before_read(lines, start, 64, active);
+}
+
+static bool flags_overwritten_or_call_before_read(
+        const std::vector<asm_line> &lines,
+        size_t start,
+        size_t budget,
+        std::unordered_set<size_t> &active) {
+    if (start >= lines.size() || budget == 0)
+        return false;
+    if (!active.insert(start).second)
+        return false;
+
+    auto finish = [&](bool result) {
+        active.erase(start);
+        return result;
+    };
+
+    for (size_t k = start; k < lines.size() && budget > 0; ++k, --budget) {
+        const auto &line = lines[k];
+        if (line.mnemonic.empty())
+            continue;
+        if (line_overwrites_flags_without_reading_carry(line) ||
+            line.mnemonic == "call") {
+            return finish(true);
+        }
+
+        std::string target;
+        if (parse_unconditional_jump(line, target)) {
+            const size_t target_idx = find_label_index(lines, target);
+            if (target_idx == lines.size())
+                return finish(false);
+            return finish(flags_overwritten_or_call_before_read(
+                lines, target_idx, budget, active));
+        }
+
+        if (line_may_read_flags_or_escape(line))
+            return finish(false);
+    }
+
+    return finish(false);
+}
+
+static bool flags_overwritten_or_call_before_read(
+        const std::vector<asm_line> &lines,
+        size_t start) {
+    std::unordered_set<size_t> active;
+    return flags_overwritten_or_call_before_read(lines, start, 64, active);
+}
+
 static bool line_overwrites_a_without_reading_it(const asm_line &line) {
     if (!line.label.empty())
         return false;
@@ -1639,6 +2284,37 @@ static bool line_reads_a_or_af(const asm_line &line) {
     return operand_has_token(ops, "a") || operand_has_token(ops, "af");
 }
 
+static bool a_dead_before_read_or_call(const std::vector<asm_line> &lines,
+                                       size_t start,
+                                       size_t budget = 32) {
+    bool a_live = true;
+    const size_t end = std::min(lines.size(), start + budget);
+    for (size_t k = start; k < end; ++k) {
+        const asm_line &line = lines[k];
+        if (line.mnemonic.empty())
+            continue;
+        if (!line.label.empty())
+            return false;
+        if (is_section_directive(line))
+            return false;
+        if (!line.mnemonic.empty() && line.mnemonic[0] == '.')
+            continue;
+        if (line.mnemonic == "call")
+            return true;
+        if (line.mnemonic == "ret" || line.mnemonic == "reti" ||
+            line.mnemonic == "retn" || line.mnemonic == "rst" ||
+            line.mnemonic == "jp" || line.mnemonic == "jr" ||
+            line.mnemonic == "djnz") {
+            return false;
+        }
+        if (a_live && line_reads_a_or_af(line))
+            return false;
+        if (line_overwrites_a_without_reading_it(line))
+            a_live = false;
+    }
+    return false;
+}
+
 static bool a_overwritten_before_read(
         const std::vector<asm_line> &lines,
         size_t start,
@@ -1694,6 +2370,236 @@ static bool a_overwritten_before_read(
         size_t start) {
     std::unordered_set<size_t> active;
     return a_overwritten_before_read(lines, start, 64, active);
+}
+
+static bool a_overwritten_or_de_return_before_read(
+        const std::vector<asm_line> &lines,
+        size_t start,
+        size_t budget,
+        std::unordered_set<size_t> &active) {
+    if (start >= lines.size() || budget == 0)
+        return false;
+    if (!active.insert(start).second)
+        return false;
+
+    auto finish = [&](bool result) {
+        active.erase(start);
+        return result;
+    };
+
+    auto next_instruction = [&](size_t &pos) -> const asm_line * {
+        while (pos < lines.size()) {
+            const asm_line &line = lines[pos++];
+            if (!line.mnemonic.empty())
+                return &line;
+        }
+        return nullptr;
+    };
+
+    auto source_reads_a = [](const std::string &src) {
+        return operand_has_token(src, "a") || operand_has_token(src, "af");
+    };
+
+    auto de_return_tail_from = [&](size_t pos) {
+        const asm_line *first = next_instruction(pos);
+        if (!first || first->mnemonic != "ld")
+            return false;
+
+        std::string dst;
+        std::string src;
+        if (!split_ld(first->operands, dst, src))
+            return false;
+        dst = trim(dst);
+        src = trim(src);
+
+        if (dst == "de") {
+            if (source_reads_a(src))
+                return false;
+            return is_modern_return_tail(lines, pos);
+        }
+
+        if (dst != "e" || source_reads_a(src))
+            return false;
+
+        const asm_line *second = next_instruction(pos);
+        if (!second || second->mnemonic != "ld")
+            return false;
+        if (!split_ld(second->operands, dst, src))
+            return false;
+        dst = trim(dst);
+        src = trim(src);
+        if (dst != "d" || source_reads_a(src))
+            return false;
+
+        return is_modern_return_tail(lines, pos);
+    };
+
+    for (size_t k = start; k < lines.size() && budget > 0; ++k, --budget) {
+        const auto &line = lines[k];
+        if (line.mnemonic.empty())
+            continue;
+        if (line_overwrites_a_without_reading_it(line))
+            return finish(true);
+        if (de_return_tail_from(k))
+            return finish(true);
+
+        std::string cc;
+        std::string target;
+        if (split_conditional_branch_target(line, cc, target)) {
+            const size_t target_idx = find_label_index(lines, target);
+            if (target_idx == lines.size())
+                return finish(false);
+            const bool taken =
+                a_overwritten_or_de_return_before_read(lines, target_idx,
+                                                       budget, active);
+            const bool fallthrough =
+                a_overwritten_or_de_return_before_read(lines, k + 1,
+                                                       budget, active);
+            return finish(taken && fallthrough);
+        }
+
+        if (parse_unconditional_jump(line, target)) {
+            const size_t target_idx = find_label_index(lines, target);
+            if (target_idx == lines.size())
+                return finish(false);
+            return finish(a_overwritten_or_de_return_before_read(
+                lines, target_idx, budget, active));
+        }
+
+        if (line_reads_a_or_af(line))
+            return finish(false);
+    }
+
+    return finish(false);
+}
+
+static bool a_overwritten_or_de_return_before_read(
+        const std::vector<asm_line> &lines,
+        size_t start) {
+    std::unordered_set<size_t> active;
+    return a_overwritten_or_de_return_before_read(lines, start, 64, active);
+}
+
+static bool a_overwritten_or_call_before_read(
+        const std::vector<asm_line> &lines,
+        size_t start,
+        size_t budget,
+        std::unordered_set<size_t> &active) {
+    if (start >= lines.size() || budget == 0)
+        return false;
+    if (!active.insert(start).second)
+        return false;
+
+    auto finish = [&](bool result) {
+        active.erase(start);
+        return result;
+    };
+
+    for (size_t k = start; k < lines.size() && budget > 0; ++k, --budget) {
+        const auto &line = lines[k];
+        if (line.mnemonic.empty())
+            continue;
+        if (line_overwrites_a_without_reading_it(line) ||
+            line.mnemonic == "call") {
+            return finish(true);
+        }
+
+        std::string cc;
+        std::string target;
+        if (split_conditional_branch_target(line, cc, target)) {
+            const size_t target_idx = find_label_index(lines, target);
+            if (target_idx == lines.size())
+                return finish(false);
+            const bool taken = a_overwritten_or_call_before_read(
+                lines, target_idx, budget, active);
+            const bool fallthrough = a_overwritten_or_call_before_read(
+                lines, k + 1, budget, active);
+            return finish(taken && fallthrough);
+        }
+
+        if (parse_unconditional_jump(line, target)) {
+            const size_t target_idx = find_label_index(lines, target);
+            if (target_idx == lines.size())
+                return finish(false);
+            return finish(a_overwritten_or_call_before_read(
+                lines, target_idx, budget, active));
+        }
+
+        if (line_reads_a_or_af(line))
+            return finish(false);
+    }
+
+    return finish(false);
+}
+
+static bool a_overwritten_or_call_before_read(
+        const std::vector<asm_line> &lines,
+        size_t start) {
+    std::unordered_set<size_t> active;
+    return a_overwritten_or_call_before_read(lines, start, 64, active);
+}
+
+static bool is_unconditional_escape(const asm_line &line) {
+    if (line.mnemonic == "ret" || line.mnemonic == "reti" ||
+        line.mnemonic == "retn" || line.mnemonic == "rst") {
+        return true;
+    }
+    std::string target;
+    return parse_unconditional_jump(line, target);
+}
+
+static size_t previous_instruction_index(const std::vector<asm_line> &lines,
+                                         size_t before) {
+    while (before > 0) {
+        --before;
+        if (!lines[before].mnemonic.empty())
+            return before;
+    }
+    return lines.size();
+}
+
+static bool line_preserves_a_value(const asm_line &line) {
+    if (line.mnemonic.empty())
+        return true;
+    if (is_section_directive(line))
+        return false;
+
+    const std::string &m = line.mnemonic;
+    const std::string ops = trim(line.operands);
+    if (m == ".globl" || m == ".global" || m == ".optsdcc" || m == ".set")
+        return true;
+    if (m == "cp" || is_or_a_self(line) || is_and_a_self(line))
+        return true;
+    if ((m == "jp" || m == "jr") && ops.find(',') != std::string::npos)
+        return true;
+    if ((m == "inc" || m == "dec") && ops != "a")
+        return true;
+    if ((m == "set" || m == "res" || m == "bit") &&
+        !operand_has_token(ops, "a") &&
+        !operand_has_token(ops, "af")) {
+        return true;
+    }
+    if (m == "ld") {
+        std::string dst;
+        std::string src;
+        if (!split_ld(line.operands, dst, src))
+            return !operand_has_token(ops, "a") &&
+                   !operand_has_token(ops, "af");
+        dst = trim(dst);
+        return dst != "a" && dst != "af";
+    }
+    if (m == "push")
+        return ops != "af";
+    if (m == "pop")
+        return ops != "af";
+    if (m == "add") {
+        std::string dst;
+        std::string src;
+        return split_ld(line.operands, dst, src) && trim(dst) != "a";
+    }
+
+    return !line_reads_a_or_af(line) &&
+           !line_overwrites_a_without_reading_it(line);
 }
 
 static bool is_accumulator_shift_without_carry_input(const asm_line &line) {
@@ -1945,19 +2851,70 @@ bool z80_peep::apply_once() {
     for (size_t i = 0; i + 1 < lines_.size(); ++i) {
         if (apply_structural_rules(lines_, i)) { changed = true; continue; }
         if (rule_bool_ifx_shortcircuit(i)) { changed = true; continue; }
-        if (rule_call_ret_to_jp(i))      { changed = true; continue; }
         if (rule_signed_le_fallthrough(lines_, i)) { changed = true; continue; }
         if (rule_invert_branch_skip(i))  { changed = true; continue; }
+        if (rule_cp_threshold_branch_fold(i)) { changed = true; continue; }
         if (rule_zero_cmp_optimize(i))   { changed = true; continue; }
+        if (rule_signed_zero_branch_from_high_bit(i)) { changed = true; continue; }
+        if (rule_page_aligned_word_bound_branch(i)) { changed = true; continue; }
+        if (rule_redundant_u8_self_mask(i)) { changed = true; continue; }
         if (rule_hl_nonzero_materialize(i)) { changed = true; continue; }
+        if (rule_ix_word_store_zero_test_from_pair(i)) { changed = true; continue; }
+        if (rule_ix_hl_store_zero_test_reload_elide(i)) { changed = true; continue; }
+        if (rule_ix_word_zero_test_direct(i)) { changed = true; continue; }
         if (rule_ex_de_hl_load_double(i)) { changed = true; continue; }
         if (rule_ix_store_reload(i))     { changed = true; continue; }
+        if (rule_ix_indexed_stack_immediate_store_run(i)) { changed = true; continue; }
+        if (rule_ix_postinc_local_immediate_store(i)) { changed = true; continue; }
+        if (rule_dead_a_indexed_load_shuttle(i)) { changed = true; continue; }
+        if (rule_dead_a_indexed_immediate_store(i)) { changed = true; continue; }
+        if (rule_a_temp_reload_after_preserving_branch(i)) { changed = true; continue; }
+        if (rule_byte_temp_zero_extend_after_test(i)) { changed = true; continue; }
+        if (rule_dead_de_spill_reload_exchange(i)) { changed = true; continue; }
+        if (rule_hl_to_de_before_hl_reload_exchange(i)) { changed = true; continue; }
+        if (rule_adjacent_byte_arg_push_pair(i)) { changed = true; continue; }
+        if (rule_ix_local_byte_store_direct(i)) { changed = true; continue; }
+        if (rule_ix_temp_ptr_immediate_store_direct(i)) { changed = true; continue; }
+        if (rule_ix_addr_materialize_sp_relative(i)) { changed = true; continue; }
+        if (rule_dead_hl_sp_frameaddr_calc(i)) { changed = true; continue; }
+        if (rule_ix_byte_left_shift_xor_temp_elide(i)) { changed = true; continue; }
+        if (rule_ix_byte_right_shift_xor_temp_elide(i)) { changed = true; continue; }
+        if (rule_truncated_promoted_byte_xor_elide(i)) { changed = true; continue; }
+        if (rule_ix_word_temp_switch_key_de_direct(i)) { changed = true; continue; }
+        if (rule_de_word_temp_reload_to_hl_stack_preserve(i)) { changed = true; continue; }
+        if (rule_de_word_temp_reload_after_address_calc_elide(i)) { changed = true; continue; }
+        if (rule_hl_word_temp_reload_after_address_calc_elide(i)) { changed = true; continue; }
+        if (rule_ix_scaled_offset_temp_elide(i)) { changed = true; continue; }
+        if (rule_ix_scaled_offset_immediate_base_elide(i)) { changed = true; continue; }
+        if (rule_de_scaled_offset_immediate_base_elide(i)) { changed = true; continue; }
+        if (rule_ix_pointer_scan_temp_to_hl_loop(i)) { changed = true; continue; }
+        if (rule_ix_index14_scaled_base_temp_elide(i)) { changed = true; continue; }
+        if (rule_dead_hl_zero_extend_before_pair_load(i)) { changed = true; continue; }
+        if (rule_dead_hl_pair_load(i)) { changed = true; continue; }
         if (rule_dead_hl_ix_load(i))     { changed = true; continue; }
         if (rule_temp_store_reload(i))   { changed = true; continue; }
+        if (rule_hl_immediate_store_direct(i)) { changed = true; continue; }
+        if (rule_pair_copy_offset_materialize(i)) { changed = true; continue; }
+        if (rule_pair_immediate_copy_reload_elide(i)) { changed = true; continue; }
+        if (rule_temp_base_subtract_result_exchange(i)) { changed = true; continue; }
+        if (rule_bc_immediate_copy_to_pair_direct(i)) { changed = true; continue; }
+        if (rule_const_add_bc_de_fold(i)) { changed = true; continue; }
         if (rule_push_hl_ix_pop_de(i))   { changed = true; continue; }
         if (rule_push_hl_load_pop_de(i)) { changed = true; continue; }
-        if (rule_push_hl_pop_de(i))      { changed = true; continue; }
         if (rule_push_hl_pop_bc(i))      { changed = true; continue; }
+        if (rule_dead_hl_de_stack_copy_to_bc(i)) { changed = true; continue; }
+        if (rule_de_result_hl_forward(i)) { changed = true; continue; }
+        if (rule_push_de_pop_hl_to_ex(i)) { changed = true; continue; }
+        if (rule_pop_bc_run_sp_adjust(i)) { changed = true; continue; }
+        if (rule_dead_bc_zero_extend_from_a(i)) { changed = true; continue; }
+        if (rule_dead_bc_hl_roundtrip(i)) { changed = true; continue; }
+        if (rule_bc_base_add_direct(i)) { changed = true; continue; }
+        if (rule_bc_index_add_reloaded_hl_to_de(i)) { changed = true; continue; }
+        if (rule_bc_saved_hl_push_word_to_de_direct(i)) { changed = true; continue; }
+        if (rule_dead_bc_hl_to_de_copy(i)) { changed = true; continue; }
+        if (rule_de_hl_equal_load_exchange(i)) { changed = true; continue; }
+        if (rule_adjacent_indexed_byte_stores_postinc(i)) { changed = true; continue; }
+        if (rule_ix_pair_compare_load_de_direct(i)) { changed = true; continue; }
         if (speed_bias_ && rule_push_pair_copy_adjacent_speed(i)) {
             changed = true;
             continue;
@@ -1986,7 +2943,7 @@ bool z80_peep::apply_once() {
             changed = true;
             continue;
         }
-        if (speed_bias_ && rule_superopt_register_move_sequences(i)) {
+        if (rule_superopt_register_move_sequences(i)) {
             changed = true;
             continue;
         }
@@ -1994,11 +2951,91 @@ bool z80_peep::apply_once() {
             changed = true;
             continue;
         }
-        if (speed_bias_ && rule_superopt_ix_word_inc_direct(i)) {
+        if (rule_superopt_temp_const_word_load_direct(i)) {
             changed = true;
             continue;
         }
-        if (speed_bias_ && rule_superopt_ix_byte_inc_direct(i)) {
+        if (rule_pair_immediate_store_direct(i)) {
+            changed = true;
+            continue;
+        }
+        if (speed_bias_ && rule_superopt_call_result_store_de_direct(i)) {
+            changed = true;
+            continue;
+        }
+        if (speed_bias_ && rule_superopt_dead_bc_store_copy(i)) {
+            changed = true;
+            continue;
+        }
+        if (speed_bias_ && rule_superopt_lowbyte_zero_extend_to_de(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_superopt_ix_word_inc_direct(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_superopt_ix_word_add1_direct(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_add_hl_de_one_to_inc(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_superopt_ix_byte_inc_direct(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_ix_byte_inc_test_direct(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_reg_byte_inc_dec_direct(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_divuint_remainder_bc_restore_elide(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_ix_byte_dec_direct(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_reg_byte_add_shuttle_elide(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_byte_addsub_shuttle_elide(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_byte_addsub_a_to_d_shuttle_elide(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_dead_d_in_byte_mul10(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_ix_byte_or_mask_set_direct(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_ix_byte_mul10_spill_elide(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_ix_byte_add_spill_elide(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_ix_byte_add_spill_branch_elide(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_unsigned_le_branch_fold(i)) {
             changed = true;
             continue;
         }
@@ -2006,11 +3043,19 @@ bool z80_peep::apply_once() {
             changed = true;
             continue;
         }
-        if (speed_bias_ && rule_superopt_compare_fallthrough_reload(i)) {
+        if (speed_bias_ && rule_superopt_ix_byte_alu_forward(i)) {
             changed = true;
             continue;
         }
-        if (speed_bias_ && rule_superopt_xor_compare_fallthrough_reload(i)) {
+        if (speed_bias_ && rule_superopt_dead_a_zero_reg(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_superopt_compare_fallthrough_reload(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_superopt_xor_compare_fallthrough_reload(i)) {
             changed = true;
             continue;
         }
@@ -2042,11 +3087,11 @@ bool z80_peep::apply_once() {
             changed = true;
             continue;
         }
-        if (speed_bias_ && rule_superopt_zero_extend_src_to_bc(i)) {
+        if (rule_superopt_zero_extend_src_to_bc(i)) {
             changed = true;
             continue;
         }
-        if (speed_bias_ && rule_superopt_zero_extend_a_to_bc(i)) {
+        if (rule_superopt_zero_extend_a_to_bc(i)) {
             changed = true;
             continue;
         }
@@ -2066,11 +3111,27 @@ bool z80_peep::apply_once() {
             changed = true;
             continue;
         }
-        if (speed_bias_ && rule_superopt_de_to_hl_dead_de_copy(i)) {
+        if (rule_superopt_de_to_hl_dead_de_copy(i)) {
             changed = true;
             continue;
         }
-        if (speed_bias_ && rule_superopt_dead_bc_return_copy(i)) {
+        if (rule_superopt_dead_bc_return_copy(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_superopt_hl_via_bc_return_de_copy(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_superopt_hl_load_return_de_direct(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_superopt_ix_word_return_de_direct(i)) {
+            changed = true;
+            continue;
+        }
+        if (rule_superopt_lowbyte_sum_return_direct(i)) {
             changed = true;
             continue;
         }
@@ -2094,7 +3155,7 @@ bool z80_peep::apply_once() {
             changed = true;
             continue;
         }
-        if (speed_bias_ && rule_superopt_dead_hl_exchange_to_de_load(i)) {
+        if (rule_superopt_dead_hl_exchange_to_de_load(i)) {
             changed = true;
             continue;
         }
@@ -2102,7 +3163,7 @@ bool z80_peep::apply_once() {
             changed = true;
             continue;
         }
-        if (speed_bias_ && rule_superopt_exchange_sandwich_de_load(i)) {
+        if (rule_superopt_exchange_sandwich_de_load(i)) {
             changed = true;
             continue;
         }
@@ -2133,12 +3194,13 @@ bool z80_peep::apply_once() {
             continue;
         }
         if (rule_push_hl_de_load(i))     { changed = true; continue; }
-        if (rule_push_pair_exchange_span(i)) { changed = true; continue; }
         if (rule_push_pair_copy_span(i)) { changed = true; continue; }
         if (rule_push_pop_same_reg_span(i)) { changed = true; continue; }
         if (rule_ix_byte_store_reload(i)) { changed = true; continue; }
+        if (rule_ix_byte_store_forward(i)) { changed = true; continue; }
         if (rule_redundant_ld(i))        { changed = true; continue; }
         if (rule_self_store(i))          { changed = true; continue; }
+        if (rule_dead_temp_ix_store(i))  { changed = true; continue; }
         if (rule_dead_hl_load(i))        { changed = true; continue; }
         if (rule_push_pop_hl(i))         { changed = true; continue; }
         if (rule_jp_next(i))             { changed = true; continue; }
@@ -2161,339 +3223,14 @@ void z80_peep::apply_passes(int passes) {
 	        }), lines_.end());
 }
 
-void z80_peep::apply_spaghetti_passes(int passes) {
-    for (int p = 0; p < passes; ++p) {
-        if (!apply_spaghetti_once())
-            break;
-    }
-}
-
-void z80_peep::apply_spaghetti_tail_passes(int passes) {
-    for (int p = 0; p < passes; ++p) {
-        if (!apply_spaghetti_tail_once())
-            break;
-    }
-}
-
-bool z80_peep::apply_spaghetti_once() {
-    struct candidate {
-        bool valid = false;
-        std::string key;
-        std::string section;
-        size_t length = 0;
-        long sequence_bytes = 0;
-        long saving = 0;
-        std::vector<size_t> starts;
-    };
-
-    if (lines_.empty())
-        return false;
-
-    std::vector<bool> is_code(lines_.size(), true);
-    std::vector<std::string> section(lines_.size());
-    bool in_code = true;
-    bool in_helper = false;
-    bool has_section_directives = false;
-    std::string current_section;
-    for (size_t i = 0; i < lines_.size(); ++i) {
-        auto &line = lines_[i];
-        if (is_spaghetti_helper_label(line))
-            in_helper = true;
-
-        std::string section_name;
-        if (is_code_section_directive(line, section_name)) {
-            has_section_directives = true;
-            in_code = true;
-            current_section = section_name;
-        } else if (is_data_section_directive(line)) {
-            has_section_directives = true;
-            in_code = false;
-            current_section = trim(line.operands);
-        } else if (is_section_directive(line)) {
-            has_section_directives = true;
-        }
-
-        is_code[i] = in_code && !in_helper;
-        section[i] = current_section;
-        if (in_helper && line.mnemonic == "ret")
-            in_helper = false;
-    }
-
-    auto valid_sequence = [&](size_t start, size_t length) {
-        if (start + length > lines_.size())
-            return false;
-        const std::string &seq_section = section[start];
-        if (seq_section.empty() && has_section_directives)
-            return false;
-        bool pure_shift_train = true;
-        for (size_t k = 0; k < length; ++k) {
-            const size_t idx = start + k;
-            if (!is_code[idx] || section[idx] != seq_section ||
-                !spaghetti_candidate_instruction(lines_[idx])) {
-                return false;
-            }
-            pure_shift_train =
-                pure_shift_train && spaghetti_shift_train_instruction(lines_[idx]);
-        }
-        return !pure_shift_train;
-    };
-
-    auto sequence_key = [&](size_t start, size_t length) {
-        std::string key = section[start] + "\n";
-        for (size_t k = 0; k < length; ++k) {
-            key += spaghetti_key_line(lines_[start + k]);
-            key += "\n";
-        }
-        return key;
-    };
-
-    auto sequence_bytes = [&](size_t start, size_t length) {
-        long bytes = 0;
-        for (size_t k = 0; k < length; ++k)
-            bytes += spaghetti_estimated_bytes(lines_[start + k]);
-        return bytes;
-    };
-
-    candidate best;
-    constexpr size_t min_length = 3;
-    constexpr size_t max_length = 12;
-    constexpr long call_bytes = 3;
-    constexpr long ret_bytes = 1;
-    constexpr long min_saving = 2;
-
-    for (size_t length = max_length; length >= min_length; --length) {
-        std::unordered_map<std::string, std::vector<size_t>> occurrences;
-        for (size_t start = 0; start + length <= lines_.size(); ++start) {
-            if (!valid_sequence(start, length))
-                continue;
-            occurrences[sequence_key(start, length)].push_back(start);
-        }
-
-        for (const auto &entry : occurrences) {
-            if (entry.second.size() < 2)
-                continue;
-
-            std::vector<size_t> starts;
-            size_t covered_until = 0;
-            bool have_covered = false;
-            for (size_t start : entry.second) {
-                if (!have_covered || start >= covered_until) {
-                    starts.push_back(start);
-                    covered_until = start + length;
-                    have_covered = true;
-                }
-            }
-            if (starts.size() < 2)
-                continue;
-
-            const long bytes = sequence_bytes(starts.front(), length);
-            const long saving =
-                (static_cast<long>(starts.size()) - 1) * bytes -
-                static_cast<long>(starts.size()) * call_bytes -
-                ret_bytes;
-            if (saving < min_saving)
-                continue;
-
-            if (!best.valid || saving > best.saving ||
-                (saving == best.saving && length > best.length)) {
-                best.valid = true;
-                best.key = entry.first;
-                best.section = section[starts.front()];
-                best.length = length;
-                best.sequence_bytes = bytes;
-                best.saving = saving;
-                best.starts = starts;
-            }
-        }
-
-        if (length == min_length)
-            break;
-    }
-
-    if (!best.valid)
-        return false;
-
-    std::unordered_set<std::string> labels;
-    for (const auto &line : lines_) {
-        if (!line.label.empty())
-            labels.insert(line.label);
-    }
-
-    std::string label;
-    for (int n = 0;; ++n) {
-        label = "__xopt_spaghetti_" + std::to_string(n);
-        if (labels.find(label) == labels.end())
-            break;
-    }
-
-    std::vector<asm_line> body;
-    body.reserve(best.length);
-    for (size_t k = 0; k < best.length; ++k)
-        body.push_back(lines_[best.starts.front() + k]);
-
-    std::sort(best.starts.begin(), best.starts.end(), std::greater<size_t>());
-    for (size_t start : best.starts) {
-        lines_[start] = asm_line::parse("\tcall\t" + label);
-        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(start + 1),
-                     lines_.begin() + static_cast<std::ptrdiff_t>(
-                         start + best.length));
-    }
-
-    std::vector<asm_line> helper;
-    helper.push_back(asm_line::parse("; xopt: spaghetti outlined duplicate kernel"));
-    if (!best.section.empty())
-        helper.push_back(asm_line::parse("\t.area\t" + best.section));
-    helper.push_back(asm_line::parse(label + ":"));
-    for (const auto &line : body)
-        helper.push_back(line);
-    helper.push_back(asm_line::parse("\tret"));
-    lines_.insert(lines_.end(), helper.begin(), helper.end());
-    return true;
-}
-
-bool z80_peep::apply_spaghetti_tail_once() {
-    struct helper_info {
-        size_t label_index = 0;
-        size_t ret_index = 0;
-    };
-    struct tail_use {
-        size_t call_index = 0;
-        size_t jump_index = 0;
-    };
-    struct use_summary {
-        bool invalid = false;
-        std::string target;
-        std::vector<tail_use> uses;
-    };
-
-    std::unordered_map<std::string, helper_info> helpers;
-    for (size_t i = 0; i < lines_.size(); ++i) {
-        const auto &line = lines_[i];
-        if (!is_spaghetti_helper_label(line))
-            continue;
-
-        size_t ret_idx = lines_.size();
-        for (size_t k = i + 1; k < lines_.size(); ++k) {
-            if (k != i + 1 && is_spaghetti_helper_label(lines_[k]))
-                break;
-            if (!lines_[k].label.empty())
-                break;
-            if (lines_[k].mnemonic == "ret") {
-                ret_idx = k;
-                break;
-            }
-        }
-        if (ret_idx != lines_.size())
-            helpers[line.label] = helper_info{i, ret_idx};
-    }
-    if (helpers.empty())
-        return false;
-
-    std::unordered_map<std::string, use_summary> uses;
-    for (const auto &entry : helpers)
-        uses[entry.first] = use_summary{};
-
-    for (size_t i = 0; i < lines_.size(); ++i) {
-        const auto &line = lines_[i];
-        if (is_spaghetti_helper_label(line))
-            continue;
-
-        std::string ref;
-        bool references_helper = false;
-        if (line.mnemonic == "call") {
-            ref = trim(line.operands);
-            references_helper = helpers.find(ref) != helpers.end();
-        } else if (line.mnemonic == "jp" || line.mnemonic == "jr" ||
-                   line.mnemonic == "djnz") {
-            std::string cc;
-            std::string target;
-            if (parse_unconditional_jump(line, target)) {
-                ref = target;
-            } else if (split_conditional_branch_target(line, cc, target)) {
-                ref = target;
-            } else {
-                ref = trim(line.operands);
-            }
-            references_helper = helpers.find(ref) != helpers.end();
-        }
-
-        if (!references_helper)
-            continue;
-
-        auto &summary = uses[ref];
-        if (line.mnemonic != "call" || i + 1 >= lines_.size() ||
-            !line.label.empty() || !lines_[i + 1].label.empty()) {
-            summary.invalid = true;
-            continue;
-        }
-
-        std::string jump_target;
-        if (!parse_unconditional_jump(lines_[i + 1], jump_target)) {
-            summary.invalid = true;
-            continue;
-        }
-
-        if (jump_target == ref || helpers.find(jump_target) != helpers.end()) {
-            summary.invalid = true;
-            continue;
-        }
-
-        if (summary.target.empty())
-            summary.target = jump_target;
-        else if (summary.target != jump_target)
-            summary.invalid = true;
-
-        summary.uses.push_back(tail_use{i, i + 1});
-    }
-
-    std::string best_helper;
-    size_t best_uses = 0;
-    for (const auto &entry : uses) {
-        const auto &summary = entry.second;
-        if (summary.invalid || summary.target.empty() || summary.uses.size() < 2)
-            continue;
-        if (summary.uses.size() > best_uses) {
-            best_helper = entry.first;
-            best_uses = summary.uses.size();
-        }
-    }
-    if (best_helper.empty())
-        return false;
-
-    const auto &summary = uses[best_helper];
-    const auto &helper = helpers[best_helper];
-    lines_[helper.ret_index] = asm_line::parse("\tjp\t" + summary.target);
-
-    std::vector<tail_use> replacements = summary.uses;
-    std::sort(replacements.begin(), replacements.end(),
-              [](const tail_use &a, const tail_use &b) {
-                  return a.call_index > b.call_index;
-              });
-    for (const auto &use : replacements) {
-        asm_line replacement = asm_line::parse("\tjp\t" + best_helper);
-        replacement.label = lines_[use.call_index].label;
-        replacement.is_label = lines_[use.call_index].is_label;
-        replacement.is_global_label = lines_[use.call_index].is_global_label;
-        lines_[use.call_index] = replacement;
-        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(use.jump_index));
-    }
-    return true;
-}
-
 std::string z80_peep::optimize(const std::string &asm_text,
 	                               bool speed_bias,
-	                               bool enable_spaghetti,
                                    int normal_passes) {
     z80_peep p;
     p.speed_bias_ = speed_bias;
     p.load(asm_text);
     if (normal_passes > 0)
         p.apply_passes(normal_passes);
-    if (enable_spaghetti) {
-        p.apply_spaghetti_passes(4);
-        p.apply_spaghetti_tail_passes(3);
-        p.apply_passes(4);
-    }
     return p.dump();
 }
 
@@ -2525,13 +3262,57 @@ bool z80_peep::rule_push_pop_hl(size_t i) {
     return false;
 }
 
-// call target; ret  →  jp target
-bool z80_peep::rule_call_ret_to_jp(size_t i) {
-    // Disabled: the assembly stream does not encode enough calling-convention
-    // metadata to prove that replacing `call target; ret` with `jp target` is
-    // safe. In particular, callee-clean conventions such as z88dk::callee rely
-    // on a real return address remaining on the stack.
-    (void)i;
+bool z80_peep::rule_cp_threshold_branch_fold(size_t i) {
+    if (i + 2 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || lines_[i].mnemonic != "cp")
+        return false;
+
+    int value = 0;
+    if (!parse_immediate_value(lines_[i].operands, value))
+        return false;
+    value = u8_value(value);
+
+    std::string cc1;
+    std::string target1;
+    if (!lines_[i + 1].label.empty() ||
+        !split_conditional_branch_target(lines_[i + 1], cc1, target1) ||
+        cc1 != "z") {
+        return false;
+    }
+
+    std::string cc2;
+    std::string target2;
+    if (!lines_[i + 2].label.empty() ||
+        !split_conditional_branch_target(lines_[i + 2], cc2, target2)) {
+        return false;
+    }
+
+    if (target1 == target2 && cc2 == "nc") {
+        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1));
+        return true;
+    }
+
+    if (target1 == target2 && cc2 == "c" && value < 255) {
+        lines_[i].operands = imm8_text(value + 1);
+        lines_[i + 1].mnemonic = lines_[i + 2].mnemonic;
+        lines_[i + 1].operands = "c, " + target1;
+        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2));
+        return true;
+    }
+
+    if (i + 3 >= lines_.size() || !lines_[i + 3].label.empty())
+        return false;
+    if (cc2 == "nc" && value < 255) {
+        std::string target3;
+        if (parse_unconditional_jump(lines_[i + 3], target3) &&
+            target3 == target1) {
+            lines_[i].operands = imm8_text(value + 1);
+            lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1));
+            return true;
+        }
+    }
+
     return false;
 }
 
@@ -2617,13 +3398,6 @@ bool z80_peep::rule_temp_store_reload(size_t i) {
 
     lines_.erase(lines_.begin() + i, lines_.begin() + i + 6);
     return true;
-}
-
-// push hl; pop de  →  ex de,hl  (nothing between)
-bool z80_peep::rule_push_hl_pop_de(size_t i) {
-    (void)i;
-    // Not safe: push/pop copies HL into DE while preserving HL; ex swaps them.
-    return false;
 }
 
 // push hl; ld hl,X; pop de  →  ex de,hl; ld hl,X
@@ -2752,6 +3526,432 @@ bool z80_peep::rule_dead_hl_load(size_t i) {
     return true;
 }
 
+bool z80_peep::rule_dead_hl_pair_load(size_t i) {
+    if (i >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty())
+        return false;
+
+    // ld hl,#imm; ld l,X; ld h,Y  ->  ld l,X; ld h,Y
+    // The immediate is dead once both bytes are overwritten.  Keep the
+    // matcher narrow: only fold pure byte sources that cannot read old HL.
+    if (i + 2 < lines_.size() &&
+        lines_[i].mnemonic == "ld" &&
+        lines_[i + 1].mnemonic == "ld" &&
+        lines_[i + 2].mnemonic == "ld" &&
+        lines_[i + 1].label.empty() &&
+        lines_[i + 2].label.empty()) {
+        std::string d0, s0, d1, s1, d2, s2;
+        if (split_ld(lines_[i].operands, d0, s0) &&
+            split_ld(lines_[i + 1].operands, d1, s1) &&
+            split_ld(lines_[i + 2].operands, d2, s2) &&
+            trim(d0) == "hl" &&
+            (is_immediate_operand(trim(s0)) || is_numeric_literal(trim(s0)))) {
+            d1 = trim(d1);
+            d2 = trim(d2);
+            auto pure_byte_source_without_old_hl = [](const std::string &src) {
+                const std::string s = lower_copy(trim(src));
+                if (s == "h" || s == "l" || s == "hl" || s == "(hl)")
+                    return false;
+                int ignored = 0;
+                return is_plain_8bit_reg(s) || is_immediate_operand(s) ||
+                       is_numeric_literal(s) || parse_ixiy_ref(s, ignored);
+            };
+            const bool full_hl_overwrite =
+                ((d1 == "l" && d2 == "h") || (d1 == "h" && d2 == "l"));
+            if (full_hl_overwrite &&
+                pure_byte_source_without_old_hl(s1) &&
+                pure_byte_source_without_old_hl(s2)) {
+                lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i));
+                return true;
+            }
+        }
+    }
+
+    size_t span = 0;
+    if (lines_[i].mnemonic == "ld") {
+        std::string dst;
+        std::string src;
+        if (split_ld(lines_[i].operands, dst, src) &&
+            trim(dst) == "hl" &&
+            (is_immediate_operand(trim(src)) || is_numeric_literal(trim(src)))) {
+            span = 1;
+        }
+    }
+
+    if (span == 0) {
+        if (i + 1 >= lines_.size() || !lines_[i + 1].label.empty())
+            return false;
+        if (!overwrites_hl_without_reading_it(lines_, i))
+            return false;
+
+        std::string d0, s0, d1, s1;
+        if (!split_ld(lines_[i].operands, d0, s0) ||
+            !split_ld(lines_[i + 1].operands, d1, s1)) {
+            return false;
+        }
+        s0 = lower_copy(trim(s0));
+        s1 = lower_copy(trim(s1));
+
+        int ignored = 0;
+        auto side_effect_free_byte_source = [&](const std::string &src) {
+            return is_plain_8bit_reg(src) || is_immediate_operand(src) ||
+                   is_numeric_literal(src) || parse_ixiy_ref(src, ignored);
+        };
+        if (!side_effect_free_byte_source(s0) ||
+            !side_effect_free_byte_source(s1)) {
+            return false;
+        }
+        span = 2;
+    }
+
+    if (!hl_dead_before_read_or_modern_return(lines_, i + span))
+        return false;
+
+    bool nearby_explicit_overwrite = false;
+    const size_t end = std::min(lines_.size(), i + span + 24);
+    for (size_t k = i + span; k < end; ++k) {
+        if (lines_[k].mnemonic.empty())
+            continue;
+        if (lines_[k].mnemonic == "call" || lines_[k].mnemonic == "ret" ||
+            lines_[k].mnemonic == "reti" || lines_[k].mnemonic == "retn" ||
+            lines_[k].mnemonic == "rst") {
+            break;
+        }
+        if (overwrites_hl_without_reading_it(lines_, k)) {
+            nearby_explicit_overwrite = true;
+            break;
+        }
+    }
+    if (!nearby_explicit_overwrite)
+        return false;
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + span));
+    return true;
+}
+
+bool z80_peep::rule_signed_zero_branch_from_high_bit(size_t i) {
+    if (i + 3 < lines_.size()) {
+        for (size_t j = i; j <= i + 3; ++j) {
+            if (!lines_[j].label.empty())
+                goto full_load_form;
+        }
+
+        std::string dst;
+        std::string src;
+        std::string cc;
+        std::string target;
+        if (lines_[i].mnemonic == "ld" &&
+            lines_[i + 1].mnemonic == "or" &&
+            lines_[i + 2].mnemonic == "sbc" &&
+            split_ld(lines_[i].operands, dst, src) &&
+            trim(dst) == "de" &&
+            immediate_is(src, 0) &&
+            is_or_a_self(lines_[i + 1]) &&
+            split_ld(lines_[i + 2].operands, dst, src) &&
+            trim(dst) == "hl" &&
+            trim(src) == "de" &&
+            split_conditional_branch_target(lines_[i + 3], cc, target) &&
+            (cc == "p" || cc == "m")) {
+            const size_t target_idx = find_label_index(lines_, target);
+            if (target_idx == lines_.size())
+                return false;
+            const size_t fallthrough = i + 4;
+            if (!flags_overwritten_before_read_or_escape(lines_, fallthrough) ||
+                !flags_overwritten_before_read_or_escape(lines_, target_idx)) {
+                return false;
+            }
+            if (!pair_value_dead_or_call_or_modern_return_before_read(
+                    lines_, fallthrough, "de", 'e', 'd') ||
+                !pair_value_dead_or_call_or_modern_return_before_read(
+                    lines_, target_idx, "de", 'e', 'd')) {
+                return false;
+            }
+
+            lines_[i] = asm_line::parse("\tbit\t7, h");
+            lines_[i + 1] = asm_line::parse(
+                "\t" + lines_[i + 3].mnemonic + "\t" +
+                std::string(cc == "p" ? "z, " : "nz, ") + target);
+            lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                         lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+            return true;
+        }
+    }
+
+full_load_form:
+    if (i + 5 >= lines_.size())
+        return false;
+    for (size_t j = i; j <= i + 5; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    if (lines_[i].mnemonic != "ld" ||
+        lines_[i + 1].mnemonic != "ld" ||
+        lines_[i + 2].mnemonic != "ld" ||
+        lines_[i + 3].mnemonic != "or" ||
+        lines_[i + 4].mnemonic != "sbc") {
+        return false;
+    }
+
+    std::string d0, s0, d1, s1, d2, s2, d4, s4;
+    if (!split_ld(lines_[i].operands, d0, s0) ||
+        !split_ld(lines_[i + 1].operands, d1, s1) ||
+        !split_ld(lines_[i + 2].operands, d2, s2) ||
+        !split_ld(lines_[i + 4].operands, d4, s4)) {
+        return false;
+    }
+    d0 = trim(d0); s0 = lower_copy(trim(s0));
+    d1 = trim(d1); s1 = lower_copy(trim(s1));
+    d2 = trim(d2); s2 = trim(s2);
+    d4 = trim(d4); s4 = trim(s4);
+
+    if (d0 != "l" || d1 != "h" || d2 != "de" ||
+        !immediate_is(s2, 0) ||
+        trim(lines_[i + 3].operands) != "a, a" ||
+        d4 != "hl" || s4 != "de") {
+        return false;
+    }
+
+    int ignored = 0;
+    auto safe_load_source = [&](const std::string &src) {
+        return is_plain_8bit_reg(src) || is_immediate_operand(src) ||
+               is_numeric_literal(src) || parse_ixiy_ref(src, ignored);
+    };
+    if (!safe_load_source(s0) || !bit_operand_supported(s1))
+        return false;
+
+    std::string cc;
+    std::string target;
+    if (!split_conditional_branch_target(lines_[i + 5], cc, target))
+        return false;
+    if (cc != "p" && cc != "m")
+        return false;
+
+    const size_t target_idx = find_label_index(lines_, target);
+    if (target_idx == lines_.size())
+        return false;
+
+    const size_t fallthrough = i + 6;
+    if (!flags_overwritten_before_read_or_escape(lines_, fallthrough) ||
+        !flags_overwritten_before_read_or_escape(lines_, target_idx)) {
+        return false;
+    }
+    if (!hl_dead_before_read_or_modern_return(lines_, fallthrough) ||
+        !hl_dead_before_read_or_modern_return(lines_, target_idx)) {
+        return false;
+    }
+    if (!pair_value_dead_or_call_or_modern_return_before_read(
+            lines_, fallthrough, "de", 'e', 'd') ||
+        !pair_value_dead_or_call_or_modern_return_before_read(
+            lines_, target_idx, "de", 'e', 'd')) {
+        return false;
+    }
+
+    lines_[i] = asm_line::parse("\tbit\t7, " + s1);
+    lines_[i + 1] = asm_line::parse(
+        "\t" + lines_[i + 5].mnemonic + "\t" +
+        std::string(cc == "p" ? "z, " : "nz, ") + target);
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 6));
+    return true;
+}
+
+bool z80_peep::rule_page_aligned_word_bound_branch(size_t i) {
+    if (i + 5 >= lines_.size())
+        return false;
+    for (size_t j = i; j <= i + 5; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    if (lines_[i].mnemonic != "ld" ||
+        lines_[i + 1].mnemonic != "ld" ||
+        lines_[i + 2].mnemonic != "ld" ||
+        lines_[i + 3].mnemonic != "or" ||
+        lines_[i + 4].mnemonic != "sbc") {
+        return false;
+    }
+
+    std::string d0, s0, d1, s1, d2, s2, d4, s4;
+    if (!split_ld(lines_[i].operands, d0, s0) ||
+        !split_ld(lines_[i + 1].operands, d1, s1) ||
+        !split_ld(lines_[i + 2].operands, d2, s2) ||
+        !split_ld(lines_[i + 4].operands, d4, s4)) {
+        return false;
+    }
+
+    d0 = trim(d0);
+    d1 = trim(d1);
+    d2 = trim(d2);
+    d4 = trim(d4);
+    s0 = lower_copy(trim(s0));
+    s1 = lower_copy(trim(s1));
+    s2 = trim(s2);
+    s4 = trim(s4);
+
+    if (d0 != "l" || d1 != "h" || d2 != "de" ||
+        !is_or_a_self(lines_[i + 3]) ||
+        d4 != "hl" || s4 != "de") {
+        return false;
+    }
+
+    int bound = 0;
+    if (!parse_immediate_value(s2, bound))
+        return false;
+    if (bound <= 0 || bound > 0xff00 || (bound & 0xff) != 0)
+        return false;
+    const int page = (bound >> 8) & 0xff;
+
+    int ignored = 0;
+    auto safe_load_source = [&](const std::string &src) {
+        return is_plain_8bit_reg(src) || is_immediate_operand(src) ||
+               is_numeric_literal(src) || parse_ixiy_ref(src, ignored);
+    };
+    if (!safe_load_source(s0) || !safe_load_source(s1))
+        return false;
+
+    std::string cc;
+    std::string target;
+    if (!split_conditional_branch_target(lines_[i + 5], cc, target))
+        return false;
+    if (cc != "c" && cc != "nc" && cc != "p" && cc != "m")
+        return false;
+
+    const size_t target_idx = find_label_index(lines_, target);
+    if (target_idx == lines_.size())
+        return false;
+
+    const size_t fallthrough = i + 6;
+    if (!flags_overwritten_or_de_return_before_read(lines_, fallthrough) ||
+        !flags_overwritten_or_de_return_before_read(lines_, target_idx)) {
+        return false;
+    }
+    if (!hl_dead_before_read_or_modern_return(lines_, fallthrough) ||
+        !hl_dead_before_read_or_modern_return(lines_, target_idx)) {
+        return false;
+    }
+    if (!pair_value_dead_or_call_or_modern_return_before_read(
+            lines_, fallthrough, "de", 'e', 'd') ||
+        !pair_value_dead_or_call_or_modern_return_before_read(
+            lines_, target_idx, "de", 'e', 'd')) {
+        return false;
+    }
+    if (s1 != "a" &&
+        (!a_overwritten_or_de_return_before_read(lines_, fallthrough) ||
+         !a_overwritten_or_de_return_before_read(lines_, target_idx))) {
+        return false;
+    }
+
+    if (s1 == "a") {
+        lines_[i] = asm_line::parse("\tcp\t#" + std::to_string(page));
+        lines_[i + 1] = lines_[i + 5];
+        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                     lines_.begin() + static_cast<std::ptrdiff_t>(i + 6));
+    } else {
+        lines_[i] = asm_line::parse("\tld\ta, " + s1);
+        lines_[i + 1] = asm_line::parse("\tcp\t#" + std::to_string(page));
+        lines_[i + 2] = lines_[i + 5];
+        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 3),
+                     lines_.begin() + static_cast<std::ptrdiff_t>(i + 6));
+    }
+    return true;
+}
+
+bool z80_peep::rule_redundant_u8_self_mask(size_t i) {
+    if (i + 2 >= lines_.size())
+        return false;
+    for (size_t j = i; j <= i + 2; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+    if (lines_[i].mnemonic != "ld" ||
+        lines_[i + 1].mnemonic != "and" ||
+        lines_[i + 2].mnemonic != "ld") {
+        return false;
+    }
+
+    std::string dst;
+    std::string src;
+    if (!split_ld(lines_[i].operands, dst, src))
+        return false;
+    dst = trim(dst);
+    src = trim(src);
+    if (dst != "a" || !is_plain_8bit_reg(src))
+        return false;
+    if (!immediate_is(lines_[i + 1].operands, 255))
+        return false;
+
+    std::string dst2;
+    std::string src2;
+    if (!split_ld(lines_[i + 2].operands, dst2, src2))
+        return false;
+    if (trim(dst2) != src || trim(src2) != "a")
+        return false;
+
+    if (!a_overwritten_before_read(lines_, i + 3))
+        return false;
+    if (!flags_overwritten_before_read_or_escape(lines_, i + 3))
+        return false;
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 3));
+    return true;
+}
+
+bool z80_peep::rule_dead_hl_zero_extend_before_pair_load(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+    for (size_t j = i; j <= i + 3; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+    if (lines_[i].mnemonic != "ld" ||
+        lines_[i + 1].mnemonic != "ld" ||
+        lines_[i + 2].mnemonic != "ld" ||
+        lines_[i + 3].mnemonic != "ld") {
+        return false;
+    }
+
+    std::string d0, s0, d1, s1, d2, s2, d3, s3;
+    if (!split_ld(lines_[i].operands, d0, s0) ||
+        !split_ld(lines_[i + 1].operands, d1, s1) ||
+        !split_ld(lines_[i + 2].operands, d2, s2) ||
+        !split_ld(lines_[i + 3].operands, d3, s3)) {
+        return false;
+    }
+    d0 = trim(d0); s0 = trim(s0);
+    d1 = trim(d1); s1 = trim(s1);
+    d2 = trim(d2); s2 = trim(s2);
+    d3 = trim(d3); s3 = trim(s3);
+
+    if (d0 != "l" || d1 != "h" || !immediate_is(s1, 0))
+        return false;
+    if (d2 != "l" || d3 != "h")
+        return false;
+
+    // The dead low-byte load must be side-effect-free.  Keep this deliberately
+    // narrow; indexed-memory forms can be handled by the existing liveness
+    // rules that already model those loads.
+    if (!is_plain_8bit_reg(s0) && !is_immediate_operand(s0) &&
+        !is_numeric_literal(s0)) {
+        return false;
+    }
+
+    auto reads_old_hl = [](const std::string &operand) {
+        return operand_has_token(operand, "hl") ||
+               operand_has_token(operand, "h") ||
+               operand_has_token(operand, "l");
+    };
+    if (reads_old_hl(s2) || reads_old_hl(s3))
+        return false;
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 2));
+    return true;
+}
+
 // ld a,#0  →  xor a
 // xor a sets Z/S/P/H/N/C; ld a,0 does not change flags.
 // Safe only when the next instruction does not rely on pre-existing flags
@@ -2780,6 +3980,880 @@ bool z80_peep::rule_ld_a_zero(size_t i) {
     return true;
 }
 
+bool z80_peep::rule_hl_immediate_store_direct(size_t i) {
+    if (i + 1 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty())
+        return false;
+
+    std::string dst;
+    std::string src;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "a" ||
+        (!is_immediate_operand(trim(src)) && !is_numeric_literal(trim(src)))) {
+        return false;
+    }
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "(hl)" || trim(src) != "a") {
+        return false;
+    }
+    if (!a_overwritten_before_read(lines_, i + 2))
+        return false;
+
+    std::string imm_dst;
+    std::string imm_src;
+    split_ld(lines_[i].operands, imm_dst, imm_src);
+    lines_[i].operands = "(hl), " + trim(imm_src);
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1));
+    return true;
+}
+
+bool z80_peep::rule_dead_a_indexed_load_shuttle(size_t i) {
+    if (i + 1 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty())
+        return false;
+
+    if (lines_[i].mnemonic != "ld" || lines_[i + 1].mnemonic != "ld")
+        return false;
+
+    std::string a_dst;
+    std::string a_src;
+    if (!split_ld(lines_[i].operands, a_dst, a_src) ||
+        trim(a_dst) != "a") {
+        return false;
+    }
+
+    a_src = trim(a_src);
+    int ignored_offset = 0;
+    if (!parse_ixiy_ref(a_src, ignored_offset))
+        return false;
+
+    std::string dst;
+    std::string src;
+    if (!split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(src) != "a") {
+        return false;
+    }
+
+    dst = trim(dst);
+    if (!is_plain_8bit_reg(dst) || dst == "a")
+        return false;
+
+    if (!a_overwritten_before_read(lines_, i + 2))
+        return false;
+
+    lines_[i].operands = dst + ", " + a_src;
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1));
+    return true;
+}
+
+bool z80_peep::rule_dead_a_indexed_immediate_store(size_t i) {
+    if (i + 1 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty())
+        return false;
+
+    if (lines_[i].mnemonic != "ld" || lines_[i + 1].mnemonic != "ld")
+        return false;
+
+    std::string dst;
+    std::string imm_src;
+    if (!split_ld(lines_[i].operands, dst, imm_src) ||
+        trim(dst) != "a") {
+        return false;
+    }
+    imm_src = trim(imm_src);
+    if (!is_immediate_operand(imm_src) && !is_numeric_literal(imm_src))
+        return false;
+
+    std::string store_dst;
+    std::string store_src;
+    if (!split_ld(lines_[i + 1].operands, store_dst, store_src) ||
+        trim(store_src) != "a") {
+        return false;
+    }
+    store_dst = trim(store_dst);
+
+    int ignored_offset = 0;
+    if (!parse_ixiy_ref(store_dst, ignored_offset))
+        return false;
+
+    if (!a_overwritten_before_read(lines_, i + 2))
+        return false;
+
+    lines_[i].operands = store_dst + ", " + imm_src;
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1));
+    return true;
+}
+
+bool z80_peep::rule_a_temp_reload_after_preserving_branch(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || lines_[i].mnemonic != "ld")
+        return false;
+
+    std::string dst;
+    std::string src;
+    int temp_off = 0;
+    if (!split_ld(lines_[i].operands, dst, src) ||
+        trim(src) != "a" ||
+        !parse_ix_ref(trim(dst), temp_off)) {
+        return false;
+    }
+
+    int locals = 0;
+    int temp_frame = 0;
+    size_t prologue_index = 0;
+    const bool have_frame =
+        current_function_frame(lines_, i, locals, temp_frame, prologue_index);
+    const size_t function_end = have_frame
+        ? function_end_after_prologue(lines_, prologue_index)
+        : lines_.size();
+
+    auto is_reload_of_temp = [&](size_t idx) {
+        if (idx >= lines_.size() || lines_[idx].mnemonic != "ld")
+            return false;
+        std::string reload_dst;
+        std::string reload_src;
+        int reload_off = 0;
+        return split_ld(lines_[idx].operands, reload_dst, reload_src) &&
+               trim(reload_dst) == "a" &&
+               parse_ix_ref(trim(reload_src), reload_off) &&
+               reload_off == temp_off;
+    };
+
+    auto erase_reload_and_maybe_store = [&](size_t reload_idx) {
+        const bool store_is_dead =
+            have_frame &&
+            ix_slot_not_read_before_rewrite(lines_, reload_idx + 1,
+                                            function_end, temp_off);
+        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(reload_idx));
+        if (store_is_dead) {
+            lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+        return true;
+    };
+
+    auto first_instruction_after_labels = [&](size_t idx,
+                                             const std::string &allowed_label,
+                                             size_t allowed_ref,
+                                             size_t &out_idx) {
+        for (; idx < lines_.size(); ++idx) {
+            const asm_line &line = lines_[idx];
+            if (line.label.empty()) {
+                if (line.mnemonic.empty())
+                    continue;
+                out_idx = idx;
+                return true;
+            }
+
+            const bool allowed =
+                !allowed_label.empty() && line.label == allowed_label &&
+                !label_has_other_control_references(lines_, line.label,
+                                                    allowed_ref);
+            const bool unreferenced =
+                label_has_other_control_references(lines_, line.label,
+                                                   lines_.size()) == false;
+            if (!allowed && !unreferenced)
+                return false;
+
+            if (!line.mnemonic.empty()) {
+                out_idx = idx;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const size_t end = std::min(lines_.size(), i + 32);
+    for (size_t k = i + 1; k < end; ++k) {
+        const asm_line &line = lines_[k];
+        if (!line.label.empty() &&
+            label_has_other_control_references(lines_, line.label,
+                                               lines_.size())) {
+            return false;
+        }
+        if (is_reload_of_temp(k)) {
+            return erase_reload_and_maybe_store(k);
+        }
+
+        std::string cc;
+        std::string target;
+        if (split_conditional_branch_target(line, cc, target)) {
+            size_t reload_idx = lines_.size();
+            if (first_instruction_after_labels(k + 1, "", lines_.size(),
+                                               reload_idx) &&
+                is_reload_of_temp(reload_idx)) {
+                return erase_reload_and_maybe_store(reload_idx);
+            }
+
+            const size_t target_idx = find_label_index(lines_, target);
+            if (target_idx > k && target_idx < end &&
+                !label_has_other_control_references(lines_, target, k)) {
+                const size_t prev_idx =
+                    previous_instruction_index(lines_, target_idx);
+                const bool no_fallthrough =
+                    target_idx == k + 1 ||
+                    (prev_idx != lines_.size() &&
+                     is_unconditional_escape(lines_[prev_idx]));
+                if (no_fallthrough &&
+                    first_instruction_after_labels(target_idx, target, k,
+                                                   reload_idx) &&
+                    is_reload_of_temp(reload_idx)) {
+                    return erase_reload_and_maybe_store(reload_idx);
+                }
+            }
+        }
+
+        if (line_writes_ix_offset(line, temp_off) || !line_preserves_a_value(line))
+            return false;
+    }
+
+    return false;
+}
+
+bool z80_peep::rule_dead_de_spill_reload_exchange(size_t i) {
+    if (i + 4 >= lines_.size())
+        return false;
+    for (size_t j = i; j <= i + 4; ++j)
+        if (!lines_[j].label.empty())
+            return false;
+
+    std::string dst;
+    std::string src;
+    int lo_off = 0;
+    int hi_off = 0;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(src) != "e" ||
+        !parse_ix_ref(trim(dst), lo_off)) {
+        return false;
+    }
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(src) != "d" ||
+        !parse_ix_ref(trim(dst), hi_off) ||
+        hi_off != lo_off + 1) {
+        return false;
+    }
+    int reload_lo_off = 0;
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "l" ||
+        !parse_ix_ref(trim(src), reload_lo_off) ||
+        reload_lo_off != lo_off) {
+        return false;
+    }
+    int reload_hi_off = 0;
+    if (lines_[i + 3].mnemonic != "ld" ||
+        !split_ld(lines_[i + 3].operands, dst, src) ||
+        trim(dst) != "h" ||
+        !parse_ix_ref(trim(src), reload_hi_off) ||
+        reload_hi_off != hi_off) {
+        return false;
+    }
+    if (!is_ex_de_hl(lines_[i + 4]))
+        return false;
+
+    if (!hl_dead_before_read_or_modern_return(lines_, i + 5))
+        return false;
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 5));
+    return true;
+}
+
+bool z80_peep::rule_hl_to_de_before_hl_reload_exchange(size_t i) {
+    if (i + 2 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty())
+        return false;
+    if (lines_[i].mnemonic != "ld" || lines_[i + 1].mnemonic != "ld")
+        return false;
+
+    std::string d0, s0, d1, s1;
+    if (!split_ld(lines_[i].operands, d0, s0) ||
+        !split_ld(lines_[i + 1].operands, d1, s1)) {
+        return false;
+    }
+    d0 = trim(d0); s0 = trim(s0);
+    d1 = trim(d1); s1 = trim(s1);
+    const bool high_low = d0 == "d" && s0 == "h" &&
+                          d1 == "e" && s1 == "l";
+    const bool low_high = d0 == "e" && s0 == "l" &&
+                          d1 == "d" && s1 == "h";
+    if (!high_low && !low_high)
+        return false;
+
+    if (!overwrites_hl_without_reading_it(lines_, i + 2))
+        return false;
+
+    lines_[i] = asm_line::parse("\tex\tde, hl");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1));
+    return true;
+}
+
+bool z80_peep::rule_pair_copy_offset_materialize(size_t i) {
+    if (i + 4 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty())
+        return false;
+    if (lines_[i].mnemonic != "ld" || lines_[i + 1].mnemonic != "ld")
+        return false;
+
+    std::string d0;
+    std::string s0;
+    std::string d1;
+    std::string s1;
+    if (!split_ld(lines_[i].operands, d0, s0) ||
+        !split_ld(lines_[i + 1].operands, d1, s1)) {
+        return false;
+    }
+    d0 = trim(d0); s0 = trim(s0);
+    d1 = trim(d1); s1 = trim(s1);
+
+    std::string pair;
+    if ((d0 == "h" && s0 == "b" && d1 == "l" && s1 == "c") ||
+        (d0 == "l" && s0 == "c" && d1 == "h" && s1 == "b")) {
+        pair = "bc";
+    } else if ((d0 == "h" && s0 == "d" && d1 == "l" && s1 == "e") ||
+               (d0 == "l" && s0 == "e" && d1 == "h" && s1 == "d")) {
+        pair = "de";
+    } else {
+        return false;
+    }
+
+    size_t k = i + 2;
+    int offset = 0;
+    std::string direction;
+    for (; k < lines_.size(); ++k) {
+        if (!lines_[k].label.empty())
+            return false;
+        if (lines_[k].mnemonic != "inc" && lines_[k].mnemonic != "dec")
+            break;
+        if (trim(lines_[k].operands) != "hl")
+            return false;
+        if (direction.empty())
+            direction = lines_[k].mnemonic;
+        if (lines_[k].mnemonic != direction)
+            return false;
+        offset += lines_[k].mnemonic == "inc" ? 1 : -1;
+    }
+
+    const int steps = std::abs(offset);
+    if (steps < 3)
+        return false;
+    if (!flags_overwritten_before_read_or_escape(lines_, k))
+        return false;
+
+    lines_[i] = asm_line::parse("\tld\thl, " + imm16_text(offset));
+    lines_[i + 1] = asm_line::parse("\tadd\thl, " + pair);
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(k));
+    return true;
+}
+
+bool z80_peep::rule_pair_immediate_copy_reload_elide(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+
+    struct pair_desc {
+        const char *pair;
+        const char *hi;
+        const char *lo;
+    };
+    static const pair_desc pairs[] = {
+        {"bc", "b", "c"},
+        {"de", "d", "e"},
+        {"hl", "h", "l"},
+    };
+
+    auto find_pair = [&](const std::string &name) -> const pair_desc * {
+        for (const auto &pair : pairs) {
+            if (name == pair.pair)
+                return &pair;
+        }
+        return nullptr;
+    };
+
+    auto ld_pair_immediate = [&](size_t idx,
+                                 const pair_desc *&pair,
+                                 std::string &imm) {
+        if (idx >= lines_.size() || !lines_[idx].label.empty() ||
+            lines_[idx].mnemonic != "ld") {
+            return false;
+        }
+        std::string dst, src;
+        if (!split_ld(lines_[idx].operands, dst, src))
+            return false;
+        dst = trim(dst);
+        src = trim(src);
+        pair = find_pair(dst);
+        if (pair == nullptr)
+            return false;
+        if (!is_immediate_operand(src) && !is_numeric_literal(src))
+            return false;
+        imm = src;
+        return true;
+    };
+
+    auto match_pair_copy = [&](size_t idx,
+                               const pair_desc *src_pair,
+                               const pair_desc *dst_pair) {
+        if (idx + 1 >= lines_.size() || src_pair == nullptr ||
+            dst_pair == nullptr) {
+            return false;
+        }
+        if (!lines_[idx].label.empty() || !lines_[idx + 1].label.empty())
+            return false;
+        if (lines_[idx].mnemonic != "ld" || lines_[idx + 1].mnemonic != "ld")
+            return false;
+
+        std::string d0, s0, d1, s1;
+        if (!split_ld(lines_[idx].operands, d0, s0) ||
+            !split_ld(lines_[idx + 1].operands, d1, s1)) {
+            return false;
+        }
+        d0 = trim(d0); s0 = trim(s0);
+        d1 = trim(d1); s1 = trim(s1);
+
+        const bool high_low =
+            d0 == dst_pair->hi && s0 == src_pair->hi &&
+            d1 == dst_pair->lo && s1 == src_pair->lo;
+        const bool low_high =
+            d0 == dst_pair->lo && s0 == src_pair->lo &&
+            d1 == dst_pair->hi && s1 == src_pair->hi;
+        return high_low || low_high;
+    };
+
+    const pair_desc *src_pair = nullptr;
+    std::string first_imm;
+    if (!ld_pair_immediate(i, src_pair, first_imm))
+        return false;
+
+    // Temp form seen after lowering symbolic address arithmetic:
+    //   ld rr,#A; ld b,rr_hi; ld c,rr_lo; ld rr,#B; ld dd_hi,b; ld dd_lo,c
+    // If BC is not observed afterwards, materialize DD directly.
+    if (i + 5 < lines_.size()) {
+        const pair_desc *bc_pair = find_pair("bc");
+        if (match_pair_copy(i + 1, src_pair, bc_pair)) {
+            const pair_desc *reload_pair = nullptr;
+            std::string reload_imm;
+            if (ld_pair_immediate(i + 3, reload_pair, reload_imm) &&
+                reload_pair == src_pair) {
+                for (const auto &dst_candidate : pairs) {
+                    if (dst_candidate.pair == src_pair->pair ||
+                        dst_candidate.pair == bc_pair->pair) {
+                        continue;
+                    }
+                    if (!match_pair_copy(i + 4, bc_pair, &dst_candidate))
+                        continue;
+                    if (!bc_overwritten_or_call_before_read_allowing_unrelated(
+                            lines_, i + 6)) {
+                        continue;
+                    }
+
+                    lines_[i] = asm_line::parse(
+                        "\tld\t" + std::string(dst_candidate.pair) + ", " +
+                        first_imm);
+                    lines_[i + 1] = lines_[i + 3];
+                    lines_.erase(
+                        lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                        lines_.begin() + static_cast<std::ptrdiff_t>(i + 6));
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Direct form:
+    //   ld rr,#A; ld dd_hi,rr_hi; ld dd_lo,rr_lo; ld rr,#B
+    for (const auto &dst_candidate : pairs) {
+        if (dst_candidate.pair == src_pair->pair)
+            continue;
+        if (!match_pair_copy(i + 1, src_pair, &dst_candidate))
+            continue;
+
+        const pair_desc *reload_pair = nullptr;
+        std::string reload_imm;
+        if (!ld_pair_immediate(i + 3, reload_pair, reload_imm) ||
+            reload_pair != src_pair) {
+            continue;
+        }
+
+        lines_[i] = asm_line::parse(
+            "\tld\t" + std::string(dst_candidate.pair) + ", " + first_imm);
+        lines_[i + 1] = lines_[i + 3];
+        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                     lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+        return true;
+    }
+
+    return false;
+}
+
+bool z80_peep::rule_temp_base_subtract_result_exchange(size_t i) {
+    if (i + 10 >= lines_.size())
+        return false;
+    for (size_t j = i; j <= i + 10; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    std::string dst, src;
+    std::string base_imm;
+    std::string limit_imm;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "hl") {
+        return false;
+    }
+    base_imm = trim(src);
+    if (!is_immediate_operand(base_imm) && !is_numeric_literal(base_imm))
+        return false;
+
+    int lo_off = 0;
+    int hi_off = 0;
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), lo_off) ||
+        trim(src) != "l") {
+        return false;
+    }
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), hi_off) ||
+        hi_off != lo_off + 1 ||
+        trim(src) != "h") {
+        return false;
+    }
+
+    if (lines_[i + 3].mnemonic != "ld" ||
+        !split_ld(lines_[i + 3].operands, dst, src) ||
+        trim(dst) != "hl") {
+        return false;
+    }
+    limit_imm = trim(src);
+    if (!is_immediate_operand(limit_imm) && !is_numeric_literal(limit_imm))
+        return false;
+
+    if (lines_[i + 4].mnemonic != "ld" ||
+        !split_ld(lines_[i + 4].operands, dst, src) ||
+        trim(dst) != "de" ||
+        trim(src) != base_imm) {
+        return false;
+    }
+    if (!is_or_a_self(lines_[i + 5]))
+        return false;
+    if (lines_[i + 6].mnemonic != "sbc" ||
+        !split_ld(lines_[i + 6].operands, dst, src) ||
+        trim(dst) != "hl" || trim(src) != "de") {
+        return false;
+    }
+
+    std::string d_dst, d_src, e_dst, e_src;
+    if (lines_[i + 7].mnemonic != "ld" ||
+        lines_[i + 8].mnemonic != "ld" ||
+        !split_ld(lines_[i + 7].operands, d_dst, d_src) ||
+        !split_ld(lines_[i + 8].operands, e_dst, e_src) ||
+        trim(d_dst) != "d" || trim(d_src) != "h" ||
+        trim(e_dst) != "e" || trim(e_src) != "l") {
+        return false;
+    }
+
+    int reload_lo = 0;
+    int reload_hi = 0;
+    if (lines_[i + 9].mnemonic != "ld" ||
+        !split_ld(lines_[i + 9].operands, dst, src) ||
+        trim(dst) != "l" ||
+        !parse_ix_ref(trim(src), reload_lo) ||
+        reload_lo != lo_off) {
+        return false;
+    }
+    if (lines_[i + 10].mnemonic != "ld" ||
+        !split_ld(lines_[i + 10].operands, dst, src) ||
+        trim(dst) != "h" ||
+        !parse_ix_ref(trim(src), reload_hi) ||
+        reload_hi != hi_off) {
+        return false;
+    }
+
+    int locals = 0;
+    int temp_frame = 0;
+    size_t prologue_index = 0;
+    if (!current_function_frame(lines_, i, locals, temp_frame, prologue_index))
+        return false;
+    if (!ix_offset_in_temp_frame(lo_off, locals, temp_frame) ||
+        !ix_offset_in_temp_frame(hi_off, locals, temp_frame)) {
+        return false;
+    }
+
+    const size_t function_end = function_end_after_prologue(lines_,
+                                                            prologue_index);
+    for (size_t k = i + 11; k < function_end; ++k) {
+        if (line_reads_ix_offset(lines_[k], lo_off) ||
+            line_reads_ix_offset(lines_[k], hi_off)) {
+            return false;
+        }
+    }
+
+    lines_[i] = asm_line::parse("\tld\thl, " + limit_imm);
+    lines_[i + 1] = asm_line::parse("\tld\tde, " + base_imm);
+    lines_[i + 2] = lines_[i + 5];
+    lines_[i + 3] = lines_[i + 6];
+    lines_[i + 4] = asm_line::parse("\tex\tde, hl");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 5),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 11));
+    return true;
+}
+
+bool z80_peep::rule_bc_immediate_copy_to_pair_direct(size_t i) {
+    if (i + 2 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || lines_[i].mnemonic != "ld")
+        return false;
+
+    std::string dst, src;
+    if (!split_ld(lines_[i].operands, dst, src))
+        return false;
+    dst = trim(dst);
+    src = trim(src);
+    if (dst != "bc" || (!is_immediate_operand(src) && !is_numeric_literal(src)))
+        return false;
+
+    struct pair_desc {
+        const char *pair;
+        const char *hi;
+        const char *lo;
+        char hi_ch;
+        char lo_ch;
+    };
+    static const pair_desc dst_pairs[] = {
+        {"de", "d", "e", 'd', 'e'},
+        {"hl", "h", "l", 'h', 'l'},
+    };
+
+    auto match_bc_copy = [&](size_t idx, const pair_desc &pair) {
+        if (idx + 1 >= lines_.size())
+            return false;
+        if (!lines_[idx].label.empty() || !lines_[idx + 1].label.empty())
+            return false;
+        if (lines_[idx].mnemonic != "ld" || lines_[idx + 1].mnemonic != "ld")
+            return false;
+
+        std::string d0, s0, d1, s1;
+        if (!split_ld(lines_[idx].operands, d0, s0) ||
+            !split_ld(lines_[idx + 1].operands, d1, s1)) {
+            return false;
+        }
+        d0 = trim(d0); s0 = trim(s0);
+        d1 = trim(d1); s1 = trim(s1);
+
+        const bool high_low =
+            d0 == pair.hi && s0 == "b" &&
+            d1 == pair.lo && s1 == "c";
+        const bool low_high =
+            d0 == pair.lo && s0 == "c" &&
+            d1 == pair.hi && s1 == "b";
+        return high_low || low_high;
+    };
+
+    const size_t max_scan = std::min(lines_.size(), i + 7);
+    for (size_t j = i + 1; j + 1 < max_scan; ++j) {
+        for (const auto &pair : dst_pairs) {
+            if (!match_bc_copy(j, pair))
+                continue;
+
+            bool safe_span = true;
+            for (size_t k = i + 1; k < j; ++k) {
+                const asm_line &span = lines_[k];
+                if (span.mnemonic.empty())
+                    continue;
+                if (!line_preserves_pair_and_sp(span, pair.pair,
+                                                pair.lo_ch, pair.hi_ch)) {
+                    safe_span = false;
+                    break;
+                }
+            }
+            if (!safe_span)
+                continue;
+            if (!bc_overwritten_or_call_before_read_allowing_unrelated(
+                    lines_, j + 2)) {
+                continue;
+            }
+
+            lines_[i] = asm_line::parse(
+                "\tld\t" + std::string(pair.pair) + ", " + src);
+            lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(j),
+                         lines_.begin() + static_cast<std::ptrdiff_t>(j + 2));
+            return true;
+        }
+
+        const asm_line &line = lines_[j];
+        if (!line.mnemonic.empty()) {
+            if (!line.label.empty() || is_section_directive(line) ||
+                line_is_control_flow_boundary(line)) {
+                return false;
+            }
+            if (line_touches_byte_or_pair(line, 'b', "bc") ||
+                line_touches_byte_or_pair(line, 'c', "bc")) {
+                return false;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool z80_peep::rule_pair_immediate_store_direct(size_t i) {
+    if (i + 2 >= lines_.size())
+        return false;
+    if (!lines_[i + 1].label.empty() || !lines_[i + 2].label.empty()) {
+        return false;
+    }
+    if (lines_[i].mnemonic != "ld" ||
+        lines_[i + 1].mnemonic != "ld" ||
+        lines_[i + 2].mnemonic != "ld") {
+        return false;
+    }
+
+    struct pair_desc {
+        const char *pair;
+        const char *lo;
+        const char *hi;
+        char lo_ch;
+        char hi_ch;
+    };
+    static const pair_desc pairs[] = {
+        {"hl", "l", "h", 'l', 'h'},
+        {"de", "e", "d", 'e', 'd'},
+        {"bc", "c", "b", 'c', 'b'},
+    };
+
+    std::string pair_dst;
+    std::string imm_src;
+    if (!split_ld(lines_[i].operands, pair_dst, imm_src))
+        return false;
+    pair_dst = trim(pair_dst);
+    imm_src = trim(imm_src);
+
+    const pair_desc *pair = nullptr;
+    for (const auto &candidate : pairs) {
+        if (pair_dst == candidate.pair) {
+            pair = &candidate;
+            break;
+        }
+    }
+    if (!pair)
+        return false;
+    if (!is_immediate_operand(imm_src) && !is_numeric_literal(imm_src))
+        return false;
+
+    std::string lo_dst;
+    std::string lo_src;
+    std::string hi_dst;
+    std::string hi_src;
+    int lo_off = 0;
+    int hi_off = 0;
+    if (!split_ld(lines_[i + 1].operands, lo_dst, lo_src) ||
+        !split_ld(lines_[i + 2].operands, hi_dst, hi_src) ||
+        !parse_ix_ref(trim(lo_dst), lo_off) ||
+        !parse_ix_ref(trim(hi_dst), hi_off) ||
+        hi_off != lo_off + 1 ||
+        trim(lo_src) != pair->lo ||
+        trim(hi_src) != pair->hi) {
+        return false;
+    }
+
+    if (!pair_dead_before_read_allowing_spaghetti(lines_, i + 3,
+                                                  pair->pair,
+                                                  pair->lo_ch,
+                                                  pair->hi_ch,
+                                                  true)) {
+        return false;
+    }
+
+    int value = 0;
+    if (!parse_immediate_value(imm_src, value))
+        return false;
+    const std::string lo_imm = imm8_text(value);
+    const std::string hi_imm = imm8_text(value >> 8);
+
+    const std::string saved_label = lines_[i].label;
+    const bool saved_is_label = lines_[i].is_label;
+    const bool saved_is_global_label = lines_[i].is_global_label;
+    const bool saved_label_has_colon = lines_[i].label_has_colon;
+    const std::string saved_comment = lines_[i].comment;
+    lines_[i] = asm_line::parse(
+        "\tld\t" + std::to_string(lo_off) + "(ix), " + lo_imm);
+    lines_[i].label = saved_label;
+    lines_[i].is_label = saved_is_label;
+    lines_[i].is_global_label = saved_is_global_label;
+    lines_[i].label_has_colon = saved_label_has_colon;
+    lines_[i].comment = saved_comment;
+    lines_[i + 1] = asm_line::parse(
+        "\tld\t" + std::to_string(hi_off) + "(ix), " + hi_imm);
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2));
+    return true;
+}
+
+bool z80_peep::rule_const_add_bc_de_fold(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+    for (size_t j = i; j <= i + 3; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    std::string dst;
+    std::string src;
+    int bc_value = 0;
+    int de_value = 0;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "bc" ||
+        !parse_immediate_value(src, bc_value)) {
+        return false;
+    }
+    if (lines_[i + 1].mnemonic != "add" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "hl" || trim(src) != "bc") {
+        return false;
+    }
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "de" ||
+        !parse_immediate_value(src, de_value)) {
+        return false;
+    }
+    if (lines_[i + 3].mnemonic != "add" ||
+        !split_ld(lines_[i + 3].operands, dst, src) ||
+        trim(dst) != "hl" || trim(src) != "de") {
+        return false;
+    }
+
+    if (!flags_overwritten_before_read_or_escape(lines_, i + 4))
+        return false;
+    if (!pair_value_dead_or_call_or_modern_return_before_read(
+            lines_, i + 4, "bc", 'c', 'b'))
+        return false;
+    if (!pair_value_dead_or_call_or_modern_return_before_read(
+            lines_, i + 4, "de", 'e', 'd'))
+        return false;
+
+    const int folded = bc_value + de_value;
+    if (folded < -32768 || folded > 65535)
+        return false;
+
+    lines_[i].operands = "bc, #" + std::to_string(folded);
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+    return true;
+}
+
 // ld N(ix),l; ld N+1(ix),h; ld l,N(ix); ld h,N+1(ix)
 // The last two lines reload HL from a slot it was just stored to, which is
 // a no-op.  Remove them.  No intermediate labels allowed.
@@ -2797,19 +4871,2889 @@ bool z80_peep::rule_ix_store_reload(size_t i) {
         l2.mnemonic != "ld" || l3.mnemonic != "ld") return false;
 
     std::string d0, s0, d1, s1, d2, s2, d3, s3;
-    if (!split_ld(l0.operands, d0, s0) || s0 != "l") return false;
+    if (!split_ld(l0.operands, d0, s0) || trim(s0) != "l") return false;
+    d0 = trim(d0);
     int off_lo; if (!parse_ix_ref(d0, off_lo)) return false;
 
-    if (!split_ld(l1.operands, d1, s1) || s1 != "h") return false;
+    if (!split_ld(l1.operands, d1, s1) || trim(s1) != "h") return false;
+    d1 = trim(d1);
     int off_hi; if (!parse_ix_ref(d1, off_hi) || off_hi != off_lo + 1) return false;
 
-    if (!split_ld(l2.operands, d2, s2) || d2 != "l") return false;
+    if (!split_ld(l2.operands, d2, s2) || trim(d2) != "l") return false;
+    s2 = trim(s2);
     int off_lo2; if (!parse_ix_ref(s2, off_lo2) || off_lo2 != off_lo) return false;
 
-    if (!split_ld(l3.operands, d3, s3) || d3 != "h") return false;
+    if (!split_ld(l3.operands, d3, s3) || trim(d3) != "h") return false;
+    s3 = trim(s3);
     int off_hi2; if (!parse_ix_ref(s3, off_hi2) || off_hi2 != off_hi) return false;
 
     lines_.erase(lines_.begin() + i + 2, lines_.begin() + i + 4);
+    return true;
+}
+
+bool z80_peep::rule_ix_postinc_local_immediate_store(size_t i) {
+    auto no_labels = [&](size_t first, size_t last) {
+        if (last >= lines_.size())
+            return false;
+        for (size_t j = first; j <= last; ++j)
+            if (!lines_[j].label.empty())
+                return false;
+        return true;
+    };
+
+    auto match_ld = [&](size_t idx, const char *want_dst,
+                        std::string *src_out = nullptr) {
+        if (idx >= lines_.size() || lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        if (!split_ld(lines_[idx].operands, dst, src))
+            return false;
+        if (trim(dst) != want_dst)
+            return false;
+        if (src_out)
+            *src_out = trim(src);
+        return true;
+    };
+
+    auto parse_ld_ix_src = [&](size_t idx, const char *want_dst, int &off) {
+        std::string src;
+        if (!match_ld(idx, want_dst, &src))
+            return false;
+        return parse_ix_ref(src, off);
+    };
+
+    auto parse_ld_ix_dst = [&](size_t idx, const char *want_src, int &off) {
+        if (idx >= lines_.size() || lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        if (!split_ld(lines_[idx].operands, dst, src) || trim(src) != want_src)
+            return false;
+        return parse_ix_ref(trim(dst), off);
+    };
+
+    auto match_address_tail = [&](size_t start, int &base_offset,
+                                  std::string &imm_src) {
+        if (start + 7 >= lines_.size())
+            return false;
+        if (!no_labels(start, start + 7))
+            return false;
+        std::string src;
+        if (lines_[start].mnemonic != "push" ||
+            trim(lines_[start].operands) != "ix" ||
+            lines_[start + 1].mnemonic != "pop" ||
+            trim(lines_[start + 1].operands) != "hl" ||
+            !match_ld(start + 2, "bc", &src) ||
+            !parse_immediate_value(src, base_offset)) {
+            return false;
+        }
+        std::string dst;
+        if (lines_[start + 3].mnemonic != "add" ||
+            !split_ld(lines_[start + 3].operands, dst, src) ||
+            trim(dst) != "hl" || trim(src) != "bc" ||
+            !match_ld(start + 4, "e", &src) || trim(src) != "a" ||
+            !match_ld(start + 5, "d", &src) || !immediate_is(src, 0) ||
+            lines_[start + 6].mnemonic != "add" ||
+            !split_ld(lines_[start + 6].operands, dst, src) ||
+            trim(dst) != "hl" || trim(src) != "de" ||
+            !match_ld(start + 7, "(hl)", &imm_src) ||
+            (!is_immediate_operand(imm_src) && !is_numeric_literal(imm_src))) {
+            return false;
+        }
+        (void)base_offset;
+        return true;
+    };
+
+    auto match_sp_address_tail = [&](size_t start, int &sp_offset,
+                                     std::string &imm_src) {
+        if (start + 5 >= lines_.size())
+            return false;
+        if (!no_labels(start, start + 5))
+            return false;
+
+        std::string dst;
+        std::string src;
+        if (!match_ld(start, "hl", &src) ||
+            !parse_immediate_value(src, sp_offset) ||
+            lines_[start + 1].mnemonic != "add" ||
+            !split_ld(lines_[start + 1].operands, dst, src) ||
+            trim(dst) != "hl" || trim(src) != "sp" ||
+            !match_ld(start + 2, "e", &src) || trim(src) != "a" ||
+            !match_ld(start + 3, "d", &src) || !immediate_is(src, 0) ||
+            lines_[start + 4].mnemonic != "add" ||
+            !split_ld(lines_[start + 4].operands, dst, src) ||
+            trim(dst) != "hl" || trim(src) != "de" ||
+            !match_ld(start + 5, "(hl)", &imm_src) ||
+            (!is_immediate_operand(imm_src) && !is_numeric_literal(imm_src))) {
+            return false;
+        }
+        return true;
+    };
+
+    auto infer_sp_offset_for_ix_offset = [&](int ix_offset,
+                                             int &sp_offset) {
+        size_t alloc_sp_idx = lines_.size();
+        int frame_delta = 0;
+        for (size_t k = i; k >= 2; --k) {
+            const size_t alloc = k - 2;
+            if (!lines_[alloc].label.empty() ||
+                !lines_[alloc + 1].label.empty() ||
+                !lines_[alloc + 2].label.empty()) {
+                if (alloc == 0)
+                    break;
+                continue;
+            }
+            std::string dst;
+            std::string src;
+            int amount = 0;
+            if (lines_[alloc].mnemonic == "ld" &&
+                split_ld(lines_[alloc].operands, dst, src) &&
+                trim(dst) == "hl" &&
+                parse_immediate_value(src, amount) &&
+                lines_[alloc + 1].mnemonic == "add" &&
+                split_ld(lines_[alloc + 1].operands, dst, src) &&
+                trim(dst) == "hl" && trim(src) == "sp" &&
+                lines_[alloc + 2].mnemonic == "ld" &&
+                split_ld(lines_[alloc + 2].operands, dst, src) &&
+                trim(dst) == "sp" && trim(src) == "hl") {
+                alloc_sp_idx = alloc + 2;
+                frame_delta = amount;
+                break;
+            }
+            if (alloc == 0)
+                break;
+        }
+        if (alloc_sp_idx == lines_.size() || frame_delta >= 0)
+            return false;
+
+        int current_delta = frame_delta;
+        for (size_t k = alloc_sp_idx + 1; k < i && k < lines_.size(); ++k) {
+            const asm_line &line = lines_[k];
+            if (line.mnemonic.empty() || is_section_directive(line))
+                continue;
+            if (line.mnemonic == "push") {
+                current_delta -= 2;
+                continue;
+            }
+            if (line.mnemonic == "pop") {
+                current_delta += 2;
+                continue;
+            }
+            if (line.mnemonic == "inc" && trim(line.operands) == "sp") {
+                current_delta += 1;
+                continue;
+            }
+            if (line.mnemonic == "dec" && trim(line.operands) == "sp") {
+                current_delta -= 1;
+                continue;
+            }
+            if (line.mnemonic == "ld") {
+                std::string dst;
+                std::string src;
+                if (split_ld(line.operands, dst, src) &&
+                    trim(dst) == "sp") {
+                    if (trim(src) == "ix") {
+                        current_delta = 0;
+                        continue;
+                    }
+                    return false;
+                }
+            }
+            if (line.mnemonic == "call" && current_delta != frame_delta)
+                return false;
+        }
+        if (current_delta != frame_delta)
+            return false;
+
+        sp_offset = ix_offset - frame_delta;
+        return true;
+    };
+
+    auto emit_replacement = [&](size_t erase_end, int index_off,
+                                int base_offset, const std::string &imm_src,
+                                bool increment_index) {
+        std::vector<asm_line> replacement;
+        replacement.push_back(asm_line::parse(
+            "\tld\ta, " + std::to_string(index_off) + "(ix)"));
+        if (increment_index) {
+            replacement.push_back(asm_line::parse(
+                "\tinc\t" + std::to_string(index_off) + "(ix)"));
+        }
+        replacement.push_back(asm_line::parse("\tld\te, a"));
+        replacement.push_back(asm_line::parse("\tld\td, #0"));
+        int sp_offset = 0;
+        if (infer_sp_offset_for_ix_offset(base_offset, sp_offset)) {
+            replacement.push_back(asm_line::parse(
+                "\tld\thl, #" + std::to_string(sp_offset)));
+            replacement.push_back(asm_line::parse("\tadd\thl, sp"));
+        } else {
+            replacement.push_back(asm_line::parse("\tpush\tix"));
+            replacement.push_back(asm_line::parse("\tpop\thl"));
+            replacement.push_back(asm_line::parse(
+                "\tld\tbc, #" + std::to_string(base_offset)));
+            replacement.push_back(asm_line::parse("\tadd\thl, bc"));
+        }
+        replacement.push_back(asm_line::parse("\tadd\thl, de"));
+        replacement.push_back(asm_line::parse("\tld\t(hl), " + imm_src));
+        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                     lines_.begin() + static_cast<std::ptrdiff_t>(erase_end));
+        lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                      replacement.begin(), replacement.end());
+    };
+
+    auto emit_sp_replacement = [&](size_t erase_end, int index_off,
+                                   int sp_offset, const std::string &imm_src,
+                                   bool increment_index) {
+        std::vector<asm_line> replacement;
+        replacement.push_back(asm_line::parse(
+            "\tld\ta, " + std::to_string(index_off) + "(ix)"));
+        if (increment_index) {
+            replacement.push_back(asm_line::parse(
+                "\tinc\t" + std::to_string(index_off) + "(ix)"));
+        }
+        replacement.push_back(asm_line::parse("\tld\te, a"));
+        replacement.push_back(asm_line::parse("\tld\td, #0"));
+        replacement.push_back(asm_line::parse(
+            "\tld\thl, #" + std::to_string(sp_offset)));
+        replacement.push_back(asm_line::parse("\tadd\thl, sp"));
+        replacement.push_back(asm_line::parse("\tadd\thl, de"));
+        replacement.push_back(asm_line::parse("\tld\t(hl), " + imm_src));
+        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                     lines_.begin() + static_cast<std::ptrdiff_t>(erase_end));
+        lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                      replacement.begin(), replacement.end());
+    };
+
+    if (i + 11 < lines_.size() && no_labels(i, i + 11)) {
+        int index_off = 0;
+        int tmp_off = 0;
+        int tmp_reload_off = 0;
+        int sp_offset = 0;
+        std::string src;
+        std::string imm_src;
+        if (parse_ld_ix_src(i, "a", index_off) &&
+            parse_ld_ix_dst(i + 1, "a", tmp_off) &&
+            lines_[i + 2].mnemonic == "inc" &&
+            parse_ix_ref(trim(lines_[i + 2].operands), tmp_reload_off) &&
+            tmp_reload_off == index_off &&
+            parse_ld_ix_src(i + 3, "a", tmp_reload_off) &&
+            tmp_reload_off == tmp_off &&
+            match_ld(i + 4, "c", &src) && trim(src) == "a" &&
+            match_ld(i + 5, "b", &src) && immediate_is(src, 0) &&
+            match_sp_address_tail(i + 6, sp_offset, imm_src) &&
+            path_overwrites_bc_before_read_or_call(lines_, i + 12)) {
+            emit_sp_replacement(i + 12, index_off, sp_offset, imm_src, true);
+            return true;
+        }
+    }
+
+    if (i + 8 < lines_.size() && no_labels(i, i + 8)) {
+        int index_off = 0;
+        int sp_offset = 0;
+        std::string src;
+        std::string imm_src;
+        if (parse_ld_ix_src(i, "a", index_off) &&
+            match_ld(i + 1, "c", &src) && trim(src) == "a" &&
+            match_ld(i + 2, "b", &src) && immediate_is(src, 0) &&
+            match_sp_address_tail(i + 3, sp_offset, imm_src) &&
+            path_overwrites_bc_before_read_or_call(lines_, i + 9)) {
+            emit_sp_replacement(i + 9, index_off, sp_offset, imm_src, false);
+            return true;
+        }
+    }
+
+    if (i + 13 < lines_.size() && no_labels(i, i + 13)) {
+        int index_off = 0;
+        int tmp_off = 0;
+        int reload_off = 0;
+        int store_off = 0;
+        int sp_offset = 0;
+        std::string src;
+        std::string imm_src;
+        if (parse_ld_ix_src(i, "a", index_off) &&
+            parse_ld_ix_dst(i + 1, "a", tmp_off) &&
+            parse_ld_ix_src(i + 2, "a", reload_off) &&
+            reload_off == index_off &&
+            lines_[i + 3].mnemonic == "add" &&
+            split_ld(lines_[i + 3].operands, src, imm_src) &&
+            trim(src) == "a" && immediate_is(imm_src, 1) &&
+            parse_ld_ix_dst(i + 4, "a", store_off) &&
+            store_off == index_off &&
+            parse_ld_ix_src(i + 5, "a", reload_off) &&
+            reload_off == tmp_off &&
+            match_ld(i + 6, "c", &src) && trim(src) == "a" &&
+            match_ld(i + 7, "b", &src) && immediate_is(src, 0) &&
+            match_sp_address_tail(i + 8, sp_offset, imm_src) &&
+            path_overwrites_bc_before_read_or_call(lines_, i + 14)) {
+            emit_sp_replacement(i + 14, index_off, sp_offset, imm_src, true);
+            return true;
+        }
+    }
+
+    if (i + 12 < lines_.size() && no_labels(i, i + 12)) {
+        int value_tmp_off = 0;
+        int index_off = 0;
+        int sp_offset = 0;
+        int inc_off = 0;
+        std::string dst;
+        std::string src;
+        if (lines_[i].mnemonic == "ld" &&
+            split_ld(lines_[i].operands, dst, src) &&
+            trim(dst) == "a" && trim(src) == "(hl)" &&
+            parse_ld_ix_dst(i + 1, "a", value_tmp_off) &&
+            parse_ld_ix_src(i + 2, "a", index_off) &&
+            match_ld(i + 3, "c", &src) && trim(src) == "a" &&
+            match_ld(i + 4, "b", &src) && immediate_is(src, 0) &&
+            match_ld(i + 5, "hl", &src) &&
+            parse_immediate_value(src, sp_offset) &&
+            lines_[i + 6].mnemonic == "add" &&
+            split_ld(lines_[i + 6].operands, dst, src) &&
+            trim(dst) == "hl" && trim(src) == "sp" &&
+            match_ld(i + 7, "e", &src) && trim(src) == "a" &&
+            match_ld(i + 8, "d", &src) && immediate_is(src, 0) &&
+            lines_[i + 9].mnemonic == "add" &&
+            split_ld(lines_[i + 9].operands, dst, src) &&
+            trim(dst) == "hl" && trim(src) == "de" &&
+            parse_ld_ix_src(i + 10, "a", value_tmp_off) &&
+            lines_[i + 11].mnemonic == "ld" &&
+            split_ld(lines_[i + 11].operands, dst, src) &&
+            trim(dst) == "(hl)" && trim(src) == "a" &&
+            lines_[i + 12].mnemonic == "inc" &&
+            parse_ix_ref(trim(lines_[i + 12].operands), inc_off) &&
+            inc_off == index_off &&
+            a_overwritten_before_read(lines_, i + 13) &&
+            path_overwrites_bc_before_read_or_call(lines_, i + 13)) {
+            std::vector<asm_line> replacement;
+            replacement.push_back(asm_line::parse("\tld\tc, (hl)"));
+            replacement.push_back(asm_line::parse(
+                "\tld\ta, " + std::to_string(index_off) + "(ix)"));
+            replacement.push_back(asm_line::parse("\tld\te, a"));
+            replacement.push_back(asm_line::parse("\tld\td, #0"));
+            replacement.push_back(asm_line::parse(
+                "\tld\thl, #" + std::to_string(sp_offset)));
+            replacement.push_back(asm_line::parse("\tadd\thl, sp"));
+            replacement.push_back(asm_line::parse("\tadd\thl, de"));
+            replacement.push_back(asm_line::parse("\tld\t(hl), c"));
+            replacement.push_back(asm_line::parse(
+                "\tinc\t" + std::to_string(index_off) + "(ix)"));
+            lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                         lines_.begin() + static_cast<std::ptrdiff_t>(i + 13));
+            lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                          replacement.begin(), replacement.end());
+            return true;
+        }
+    }
+
+    if (i + 14 < lines_.size() && no_labels(i, i + 14)) {
+        int index_off = 0;
+        int tmp_off = 0;
+        int tmp_reload_off = 0;
+        int base_offset = 0;
+        std::string src;
+        std::string imm_src;
+        std::string dst;
+        if (parse_ld_ix_src(i, "a", index_off) &&
+            parse_ld_ix_dst(i + 1, "a", tmp_off) &&
+            lines_[i + 2].mnemonic == "inc" &&
+            parse_ix_ref(trim(lines_[i + 2].operands), tmp_reload_off) &&
+            tmp_reload_off == index_off &&
+            parse_ld_ix_src(i + 3, "a", tmp_reload_off) &&
+            tmp_reload_off == tmp_off &&
+            match_ld(i + 4, "l", &src) && trim(src) == "a" &&
+            match_ld(i + 5, "h", &src) && immediate_is(src, 0) &&
+            match_ld(i + 6, "b", &src) && trim(src) == "h" &&
+            match_ld(i + 7, "c", &src) && trim(src) == "l" &&
+            match_address_tail(i + 8, base_offset, imm_src)) {
+            emit_replacement(i + 16, index_off, base_offset, imm_src, true);
+            return true;
+        }
+    }
+
+    if (i + 12 < lines_.size() && no_labels(i, i + 12)) {
+        int index_off = 0;
+        int base_offset = 0;
+        std::string src;
+        std::string imm_src;
+        if (parse_ld_ix_src(i, "a", index_off) &&
+            match_ld(i + 1, "l", &src) && trim(src) == "a" &&
+            match_ld(i + 2, "h", &src) && immediate_is(src, 0) &&
+            match_ld(i + 3, "b", &src) && trim(src) == "h" &&
+            match_ld(i + 4, "c", &src) && trim(src) == "l" &&
+            match_address_tail(i + 5, base_offset, imm_src)) {
+            emit_replacement(i + 13, index_off, base_offset, imm_src, false);
+            return true;
+        }
+    }
+
+    if (i + 13 < lines_.size() && no_labels(i, i + 13)) {
+        int index_off = 0;
+        int tmp_off = 0;
+        int reload_off = 0;
+        int store_off = 0;
+        int base_offset = 0;
+        std::string src;
+        std::string imm_src;
+        if (parse_ld_ix_src(i, "a", index_off) &&
+            parse_ld_ix_dst(i + 1, "a", tmp_off) &&
+            parse_ld_ix_src(i + 2, "a", reload_off) &&
+            reload_off == index_off &&
+            lines_[i + 3].mnemonic == "add" &&
+            split_ld(lines_[i + 3].operands, src, imm_src) &&
+            trim(src) == "a" && immediate_is(imm_src, 1) &&
+            parse_ld_ix_dst(i + 4, "a", store_off) &&
+            store_off == index_off &&
+            parse_ld_ix_src(i + 5, "a", reload_off) &&
+            reload_off == tmp_off &&
+            match_ld(i + 6, "e", &src) && trim(src) == "a" &&
+            match_ld(i + 7, "d", &src) && immediate_is(src, 0) &&
+            match_address_tail(i + 8, base_offset, imm_src)) {
+            emit_replacement(i + 16, index_off, base_offset, imm_src, true);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool z80_peep::rule_ix_indexed_stack_immediate_store_run(size_t i) {
+    struct store_step {
+        std::string imm;
+        bool increments_index = false;
+        size_t next = 0;
+    };
+
+    auto no_label = [&](size_t idx) {
+        return idx < lines_.size() && lines_[idx].label.empty();
+    };
+
+    auto match_ld = [&](size_t idx, const char *want_dst,
+                        std::string *src_out = nullptr) {
+        if (idx >= lines_.size() || !lines_[idx].label.empty() ||
+            lines_[idx].mnemonic != "ld") {
+            return false;
+        }
+        std::string dst;
+        std::string src;
+        if (!split_ld(lines_[idx].operands, dst, src))
+            return false;
+        if (trim(dst) != want_dst)
+            return false;
+        if (src_out)
+            *src_out = trim(src);
+        return true;
+    };
+
+    auto match_add = [&](size_t idx, const char *dst_want,
+                         const char *src_want) {
+        if (idx >= lines_.size() || !lines_[idx].label.empty() ||
+            lines_[idx].mnemonic != "add") {
+            return false;
+        }
+        std::string dst;
+        std::string src;
+        return split_ld(lines_[idx].operands, dst, src) &&
+               trim(dst) == dst_want && trim(src) == src_want;
+    };
+
+    auto match_store = [&](size_t pos, int &index_off, std::string &base_src,
+                           store_step &step) {
+        if (pos + 6 >= lines_.size())
+            return false;
+
+        std::string src;
+        int parsed_index = 0;
+        if (!match_ld(pos, "a", &src) || !parse_ix_ref(src, parsed_index))
+            return false;
+
+        size_t p = pos + 1;
+        bool inc_index = false;
+        if (p < lines_.size() && no_label(p) && lines_[p].mnemonic == "inc") {
+            int inc_off = 0;
+            if (!parse_ix_ref(trim(lines_[p].operands), inc_off) ||
+                inc_off != parsed_index) {
+                return false;
+            }
+            inc_index = true;
+            ++p;
+        }
+
+        std::string base;
+        std::string imm;
+        bool matched_tail = false;
+
+        if (p + 5 < lines_.size() &&
+            match_ld(p, "hl", &base) &&
+            match_add(p + 1, "hl", "sp") &&
+            match_ld(p + 2, "e", &src) && trim(src) == "a" &&
+            match_ld(p + 3, "d", &src) && immediate_is(src, 0) &&
+            match_add(p + 4, "hl", "de") &&
+            match_ld(p + 5, "(hl)", &imm) &&
+            (is_immediate_operand(imm) || is_numeric_literal(imm))) {
+            matched_tail = true;
+        } else if (p + 5 < lines_.size() &&
+                   match_ld(p, "e", &src) && trim(src) == "a" &&
+                   match_ld(p + 1, "d", &src) && immediate_is(src, 0) &&
+                   match_ld(p + 2, "hl", &base) &&
+                   match_add(p + 3, "hl", "sp") &&
+                   match_add(p + 4, "hl", "de") &&
+                   match_ld(p + 5, "(hl)", &imm) &&
+                   (is_immediate_operand(imm) || is_numeric_literal(imm))) {
+            matched_tail = true;
+        }
+
+        if (!matched_tail)
+            return false;
+
+        if (base_src.empty())
+            base_src = trim(base);
+        else if (base_src != trim(base))
+            return false;
+
+        if (index_off == 0x7fffffff)
+            index_off = parsed_index;
+        else if (index_off != parsed_index)
+            return false;
+
+        step.imm = trim(imm);
+        step.increments_index = inc_index;
+        step.next = p + 6;
+        return true;
+    };
+
+    auto flags_dead_before_observation = [&](size_t start) {
+        if (flags_overwritten_before_read_or_escape(lines_, start))
+            return true;
+        const size_t end = std::min(lines_.size(), start + 48);
+        for (size_t k = start; k < end; ++k) {
+            const asm_line &line = lines_[k];
+            if (line.mnemonic.empty())
+                continue;
+            if (line_overwrites_flags_without_reading_carry(line))
+                return true;
+            if (line.mnemonic == "call" &&
+                trim(line.operands).find(',') == std::string::npos) {
+                return true;
+            }
+            if (line_may_read_flags_or_escape(line))
+                return false;
+        }
+        return false;
+    };
+
+    auto de_overwritten_straightline_before_read = [&](size_t start) {
+        bool d_written = false;
+        bool e_written = false;
+        const size_t end = std::min(lines_.size(), start + 48);
+        for (size_t k = start; k < end; ++k) {
+            const asm_line &line = lines_[k];
+            if (line.mnemonic.empty())
+                continue;
+            if (!line.label.empty())
+                return false;
+            if (is_section_directive(line))
+                return false;
+            if (!line.mnemonic.empty() && line.mnemonic[0] == '.')
+                continue;
+
+            if (overwrites_pair_without_reading_it(lines_, k, "de", 'e', 'd'))
+                return true;
+
+            if (line.mnemonic == "ld") {
+                std::string dst;
+                std::string src;
+                if (!split_ld(line.operands, dst, src))
+                    return false;
+                dst = trim(dst);
+                src = trim(src);
+
+                if (operand_mentions_pair_or_bytes(src, "de", 'e', 'd') ||
+                    dst == "(de)") {
+                    return false;
+                }
+                if (dst == "d") {
+                    d_written = true;
+                } else if (dst == "e") {
+                    e_written = true;
+                } else if (operand_mentions_pair_or_bytes(dst, "de", 'e', 'd')) {
+                    return false;
+                }
+                if (d_written && e_written)
+                    return true;
+                continue;
+            }
+
+            if (line.mnemonic == "call" || line.mnemonic == "ret" ||
+                line.mnemonic == "reti" || line.mnemonic == "retn" ||
+                line.mnemonic == "rst" || line.mnemonic == "jp" ||
+                line.mnemonic == "jr" || line.mnemonic == "djnz" ||
+                line.mnemonic == "ex" || line.mnemonic == "exx") {
+                return false;
+            }
+            if (operand_mentions_pair_or_bytes(line.operands, "de", 'e', 'd'))
+                return false;
+        }
+        return false;
+    };
+
+    int index_off = 0x7fffffff;
+    std::string base_src;
+    std::vector<store_step> steps;
+    size_t pos = i;
+    bool saw_final = false;
+    for (size_t guard = 0; guard < 8; ++guard) {
+        store_step step;
+        if (!match_store(pos, index_off, base_src, step))
+            break;
+        steps.push_back(step);
+        pos = step.next;
+        if (!step.increments_index) {
+            saw_final = true;
+            break;
+        }
+    }
+
+    if (!saw_final || steps.size() < 3)
+        return false;
+    for (size_t k = 0; k + 1 < steps.size(); ++k)
+        if (!steps[k].increments_index)
+            return false;
+
+    int locals = 0;
+    int temp_frame = 0;
+    size_t prologue_index = 0;
+    if (!current_function_frame(lines_, i, locals, temp_frame, prologue_index))
+        return false;
+    const size_t fn_end = function_end_after_prologue(lines_, prologue_index);
+
+    if (!ix_slot_not_read_before_rewrite(lines_, pos, fn_end, index_off))
+        return false;
+    if (!a_overwritten_before_read(lines_, pos))
+        return false;
+    if (!de_overwritten_straightline_before_read(pos))
+        return false;
+    if (!flags_dead_before_observation(pos))
+        return false;
+
+    std::vector<asm_line> replacement;
+    replacement.push_back(asm_line::parse(
+        "\tld\ta, " + std::to_string(index_off) + "(ix)"));
+    replacement.push_back(asm_line::parse("\tld\te, a"));
+    replacement.push_back(asm_line::parse("\tld\td, #0"));
+    replacement.push_back(asm_line::parse("\tld\thl, " + base_src));
+    replacement.push_back(asm_line::parse("\tadd\thl, sp"));
+    replacement.push_back(asm_line::parse("\tadd\thl, de"));
+    replacement.push_back(asm_line::parse("\tld\t(hl), " + steps.front().imm));
+    for (size_t k = 1; k < steps.size(); ++k) {
+        replacement.push_back(asm_line::parse("\tinc\thl"));
+        replacement.push_back(asm_line::parse("\tld\t(hl), " + steps[k].imm));
+    }
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(pos));
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                  replacement.begin(), replacement.end());
+    return true;
+}
+
+bool z80_peep::rule_small_stack_alloc_push_af(size_t i) {
+    if (i + 2 >= lines_.size())
+        return false;
+    for (size_t k = i; k <= i + 2; ++k) {
+        if (!lines_[k].label.empty())
+            return false;
+    }
+    if (lines_[i].mnemonic != "ld" ||
+        lines_[i + 1].mnemonic != "add" ||
+        lines_[i + 2].mnemonic != "ld") {
+        return false;
+    }
+
+    std::string dst;
+    std::string src;
+    int amount = 0;
+    if (!split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "hl" ||
+        !parse_immediate_value(src, amount) ||
+        amount >= 0) {
+        return false;
+    }
+    const int bytes = -amount;
+    if (bytes <= 0 || bytes > 12)
+        return false;
+
+    if (!split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "hl" || trim(src) != "sp") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "sp" || trim(src) != "hl") {
+        return false;
+    }
+
+    const int replacement_bytes = bytes / 2 + (bytes & 1);
+    if (replacement_bytes >= 7)
+        return false;
+
+    int locals = 0;
+    int temp_frame = 0;
+    size_t prologue_index = 0;
+    const bool have_frame =
+        current_function_frame(lines_, i, locals, temp_frame, prologue_index);
+    bool in_prologue_alloc = have_frame && i > prologue_index &&
+                             i - prologue_index < 24;
+    if (in_prologue_alloc) {
+        for (size_t k = prologue_index + 1; k < i; ++k) {
+            const asm_line &line = lines_[k];
+            if (!line.label.empty() || is_section_directive(line)) {
+                in_prologue_alloc = false;
+                break;
+            }
+            if (line.mnemonic == "call" &&
+                trim(line.operands) != "__sdcc_enter_ix" &&
+                trim(line.operands) != "___sdcc_enter_ix") {
+                in_prologue_alloc = false;
+                break;
+            }
+            if (line.mnemonic == "ret" || line.mnemonic == "reti" ||
+                line.mnemonic == "retn" || line.mnemonic == "rst" ||
+                line.mnemonic == "jp" || line.mnemonic == "jr" ||
+                line.mnemonic == "djnz") {
+                in_prologue_alloc = false;
+                break;
+            }
+        }
+    }
+
+    if (!in_prologue_alloc &&
+        !flags_overwritten_before_read_or_escape(lines_, i + 3)) {
+        return false;
+    }
+
+    std::vector<asm_line> replacement;
+    replacement.reserve(static_cast<size_t>(replacement_bytes));
+    for (int k = 0; k < bytes / 2; ++k)
+        replacement.push_back(asm_line::parse("\tpush\taf"));
+    if (bytes & 1)
+        replacement.push_back(asm_line::parse("\tdec\tsp"));
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 3));
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                  replacement.begin(), replacement.end());
+    return true;
+}
+
+bool z80_peep::rule_ix_addr_materialize_sp_relative(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty())
+        return false;
+    if (lines_[i].mnemonic != "push" || trim(lines_[i].operands) != "ix" ||
+        lines_[i + 1].mnemonic != "pop" || trim(lines_[i + 1].operands) != "hl") {
+        return false;
+    }
+
+    auto infer_current_delta = [&](int &delta_out) {
+        size_t anchor = lines_.size();
+        int frame_delta = 0;
+        for (size_t k = i; k > 0; --k) {
+            const size_t idx = k - 1;
+            std::string dst;
+            std::string src;
+            if (idx >= 2) {
+                int amount = 0;
+                if (lines_[idx - 2].mnemonic == "ld" &&
+                    split_ld(lines_[idx - 2].operands, dst, src) &&
+                    trim(dst) == "hl" &&
+                    parse_immediate_value(src, amount) &&
+                    lines_[idx - 1].mnemonic == "add" &&
+                    split_ld(lines_[idx - 1].operands, dst, src) &&
+                    trim(dst) == "hl" && trim(src) == "sp" &&
+                    lines_[idx].mnemonic == "ld" &&
+                    split_ld(lines_[idx].operands, dst, src) &&
+                    trim(dst) == "sp" && trim(src) == "hl") {
+                    anchor = idx;
+                    frame_delta = amount;
+                    break;
+                }
+            }
+
+            if (lines_[idx].mnemonic == "call" &&
+                (trim(lines_[idx].operands) == "__sdcc_enter_ix" ||
+                 trim(lines_[idx].operands) == "___sdcc_enter_ix")) {
+                anchor = idx;
+                frame_delta = 0;
+                break;
+            }
+
+            if (idx >= 2 &&
+                lines_[idx - 2].mnemonic == "push" &&
+                trim(lines_[idx - 2].operands) == "ix" &&
+                lines_[idx - 1].mnemonic == "ld" &&
+                split_ld(lines_[idx - 1].operands, dst, src) &&
+                trim(dst) == "ix" && immediate_is(src, 0) &&
+                lines_[idx].mnemonic == "add" &&
+                split_ld(lines_[idx].operands, dst, src) &&
+                trim(dst) == "ix" && trim(src) == "sp") {
+                anchor = idx;
+                frame_delta = 0;
+                break;
+            }
+        }
+
+        if (anchor == lines_.size())
+            return false;
+
+        int current_delta = frame_delta;
+        for (size_t k = anchor + 1; k < i; ++k) {
+            const asm_line &line = lines_[k];
+            if (line.mnemonic.empty() || is_section_directive(line))
+                continue;
+            if (line.mnemonic == "push") {
+                current_delta -= 2;
+                continue;
+            }
+            if (line.mnemonic == "pop") {
+                current_delta += 2;
+                continue;
+            }
+            if (line.mnemonic == "inc" && trim(line.operands) == "sp") {
+                current_delta += 1;
+                continue;
+            }
+            if (line.mnemonic == "dec" && trim(line.operands) == "sp") {
+                current_delta -= 1;
+                continue;
+            }
+            if (line.mnemonic == "ld") {
+                std::string dst;
+                std::string src;
+                if (split_ld(line.operands, dst, src) &&
+                    trim(dst) == "sp") {
+                    if (trim(src) == "ix") {
+                        current_delta = 0;
+                        continue;
+                    }
+                    return false;
+                }
+            }
+            if (line.mnemonic == "call" && current_delta != frame_delta)
+                return false;
+        }
+
+        delta_out = current_delta;
+        return true;
+    };
+
+    int offset = 0;
+    size_t end = i + 2;
+    bool saw_add = false;
+    if (end + 1 < lines_.size() &&
+        lines_[end].label.empty() &&
+        lines_[end + 1].label.empty()) {
+        std::string dst;
+        std::string src;
+        if (lines_[end].mnemonic == "ld" &&
+            split_ld(lines_[end].operands, dst, src) &&
+            trim(dst) == "bc" &&
+            parse_immediate_value(src, offset) &&
+            lines_[end + 1].mnemonic == "add" &&
+            split_ld(lines_[end + 1].operands, dst, src) &&
+            trim(dst) == "hl" && trim(src) == "bc") {
+            end += 2;
+            saw_add = true;
+        }
+    }
+    if (end + 1 < lines_.size() &&
+        lines_[end].label.empty() &&
+        lines_[end + 1].label.empty()) {
+        std::string dst;
+        std::string src;
+        int extra = 0;
+        if (lines_[end].mnemonic == "ld" &&
+            split_ld(lines_[end].operands, dst, src) &&
+            trim(dst) == "de" &&
+            parse_immediate_value(src, extra) &&
+            lines_[end + 1].mnemonic == "add" &&
+            split_ld(lines_[end + 1].operands, dst, src) &&
+            trim(dst) == "hl" && trim(src) == "de") {
+            offset += extra;
+            end += 2;
+        }
+    }
+
+    int adjust = 0;
+    while (end < lines_.size() &&
+           lines_[end].label.empty() &&
+           (lines_[end].mnemonic == "inc" ||
+            lines_[end].mnemonic == "dec") &&
+           trim(lines_[end].operands) == "hl") {
+        adjust += lines_[end].mnemonic == "inc" ? 1 : -1;
+        if (adjust > 64 || adjust < -64)
+            return false;
+        ++end;
+    }
+    offset += adjust;
+    if (!saw_add && adjust > -2 && adjust < 2)
+        return false;
+
+    int current_delta = 0;
+    if (!infer_current_delta(current_delta))
+        return false;
+
+    const int sp_offset = offset - current_delta;
+    std::vector<asm_line> replacement;
+    replacement.push_back(asm_line::parse(
+        "\tld\thl, #" + std::to_string(sp_offset)));
+    replacement.push_back(asm_line::parse("\tadd\thl, sp"));
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(end));
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                  replacement.begin(), replacement.end());
+    return true;
+}
+
+bool z80_peep::rule_adjacent_byte_arg_push_pair(size_t i) {
+    if (i + 5 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 5; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    auto match_push_byte = [&](size_t idx, std::string &src_out) {
+        if (idx + 2 >= lines_.size())
+            return false;
+        if (lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        if (!split_ld(lines_[idx].operands, dst, src) ||
+            trim(dst) != "a") {
+            return false;
+        }
+        if (lines_[idx + 1].mnemonic != "push" ||
+            trim(lines_[idx + 1].operands) != "af" ||
+            lines_[idx + 2].mnemonic != "inc" ||
+            trim(lines_[idx + 2].operands) != "sp") {
+            return false;
+        }
+        src = trim(src);
+        if (operand_has_token(src, "a") || operand_has_token(src, "af") ||
+            operand_has_token(src, "b") || operand_has_token(src, "bc") ||
+            operand_has_token(src, "c")) {
+            return false;
+        }
+        if (!is_reg8(src) && !is_immediate_operand(src) &&
+            !is_numeric_literal(src) && !uses_ixiy_disp(src) &&
+            !uses_hl_indirect(src)) {
+            return false;
+        }
+        src_out = src;
+        return true;
+    };
+
+    std::string first_src;
+    std::string second_src;
+    if (!match_push_byte(i, first_src) ||
+        !match_push_byte(i + 3, second_src)) {
+        return false;
+    }
+
+    auto bc_dead_after_pack = [&](size_t start) {
+        const size_t end = std::min(lines_.size(), start + 32);
+        for (size_t k = start; k < end; ++k) {
+            const asm_line &line = lines_[k];
+            if (line.mnemonic.empty())
+                continue;
+            if (!line.label.empty() || is_section_directive(line))
+                return false;
+            if (overwrites_pair_without_reading_it(lines_, k, "bc", 'c', 'b'))
+                return true;
+            if (line.mnemonic == "call")
+                return true;
+            if (line.mnemonic == "ret" && trim(line.operands).empty())
+                return true;
+            const std::string &m = line.mnemonic;
+            if (m == "jp" || m == "jr" || m == "djnz" ||
+                m == "rst" || m == "reti" || m == "retn" ||
+                m == "exx" || m == "ldi" || m == "ldir" ||
+                m == "ldd" || m == "lddr" || m == "cpi" ||
+                m == "cpir" || m == "cpd" || m == "cpdr") {
+                return false;
+            }
+            if (operand_mentions_pair_or_bytes(line.operands, "bc", 'c', 'b'))
+                return false;
+        }
+        return false;
+    };
+
+    if (!a_dead_before_read_or_call(lines_, i + 6))
+        return false;
+    if (!bc_dead_after_pack(i + 6))
+        return false;
+
+    std::vector<asm_line> replacement;
+    replacement.push_back(asm_line::parse("\tld\tb, " + first_src));
+    replacement.push_back(asm_line::parse("\tld\tc, " + second_src));
+    replacement.push_back(asm_line::parse("\tpush\tbc"));
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 6));
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                  replacement.begin(), replacement.end());
+    return true;
+}
+
+bool z80_peep::rule_ix_local_byte_store_direct(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 1; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    if (lines_[i].mnemonic != "push" || trim(lines_[i].operands) != "ix")
+        return false;
+    if (lines_[i + 1].mnemonic != "pop" ||
+        trim(lines_[i + 1].operands) != "hl") {
+        return false;
+    }
+
+    std::string dst;
+    std::string src;
+    int base_offset = 0;
+    size_t value_idx = i + 2;
+    if (value_idx + 1 < lines_.size() &&
+        lines_[value_idx].label.empty() &&
+        lines_[value_idx + 1].label.empty() &&
+        lines_[value_idx].mnemonic == "ld" &&
+        split_ld(lines_[value_idx].operands, dst, src) &&
+        trim(dst) == "bc" &&
+        parse_immediate_value(src, base_offset) &&
+        lines_[value_idx + 1].mnemonic == "add" &&
+        split_ld(lines_[value_idx + 1].operands, dst, src) &&
+        trim(dst) == "hl" && trim(src) == "bc") {
+        value_idx += 2;
+    }
+
+    int offset_adjust = 0;
+    while (value_idx < lines_.size() &&
+           lines_[value_idx].label.empty() &&
+           (lines_[value_idx].mnemonic == "inc" ||
+            lines_[value_idx].mnemonic == "dec") &&
+           trim(lines_[value_idx].operands) == "hl") {
+        offset_adjust += lines_[value_idx].mnemonic == "inc" ? 1 : -1;
+        if (offset_adjust > 64 || offset_adjust < -64)
+            return false;
+        ++value_idx;
+    }
+    if (value_idx >= lines_.size())
+        return false;
+
+    for (size_t j = i + 2; j <= value_idx; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    const asm_line &value = lines_[value_idx];
+    bool produces_a = false;
+    bool value_already_in_a = false;
+    size_t store_idx = value_idx + 1;
+    if (value.mnemonic == "ld" &&
+        split_ld(value.operands, dst, src) &&
+        trim(dst) == "a" &&
+        (is_immediate_operand(trim(src)) || is_numeric_literal(trim(src)))) {
+        produces_a = true;
+    } else if (is_xor_a_self(value)) {
+        produces_a = true;
+    } else if (value.mnemonic == "ld" &&
+               split_ld(value.operands, dst, src) &&
+               trim(dst) == "(hl)" && trim(src) == "a") {
+        value_already_in_a = true;
+        store_idx = value_idx;
+    }
+    if (!produces_a && !value_already_in_a)
+        return false;
+
+    if (produces_a) {
+        if (store_idx >= lines_.size() ||
+            !lines_[store_idx].label.empty() ||
+            lines_[store_idx].mnemonic != "ld" ||
+            !split_ld(lines_[store_idx].operands, dst, src) ||
+            trim(dst) != "(hl)" || trim(src) != "a") {
+            return false;
+        }
+    }
+
+    const int final_offset = base_offset + offset_adjust;
+    if (final_offset < -128 || final_offset > 127)
+        return false;
+
+    const size_t after = store_idx + 1;
+    const bool next_push_ix_pop_hl =
+        after + 1 < lines_.size() &&
+        lines_[after].label.empty() &&
+        lines_[after + 1].label.empty() &&
+        lines_[after].mnemonic == "push" &&
+        trim(lines_[after].operands) == "ix" &&
+        lines_[after + 1].mnemonic == "pop" &&
+        trim(lines_[after + 1].operands) == "hl";
+    if (!next_push_ix_pop_hl &&
+        !path_overwrites_hl_before_read(lines_, after)) {
+        return false;
+    }
+
+    std::vector<asm_line> replacement;
+    if (produces_a)
+        replacement.push_back(value);
+    replacement.push_back(asm_line::parse(
+        "\tld\t" + std::to_string(final_offset) + "(ix), a"));
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(store_idx + 1));
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                  replacement.begin(), replacement.end());
+    return true;
+}
+
+bool z80_peep::rule_ix_temp_ptr_immediate_store_direct(size_t i) {
+    if (i + 2 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 2; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    std::string dst;
+    std::string src;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "l") {
+        return false;
+    }
+    int lo_offset = 0;
+    if (!parse_ix_ref(trim(src), lo_offset))
+        return false;
+
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "h") {
+        return false;
+    }
+    int hi_offset = 0;
+    if (!parse_ix_ref(trim(src), hi_offset) ||
+        hi_offset != lo_offset + 1) {
+        return false;
+    }
+
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "(hl)" ||
+        (!is_immediate_operand(trim(src)) && !is_numeric_literal(trim(src)))) {
+        return false;
+    }
+
+    int locals = 0;
+    int temp_frame = 0;
+    size_t prologue_index = 0;
+    if (!current_function_frame(lines_, i, locals, temp_frame, prologue_index))
+        return false;
+    if (!ix_offset_in_temp_frame(lo_offset, locals, temp_frame) ||
+        !ix_offset_in_temp_frame(hi_offset, locals, temp_frame)) {
+        return false;
+    }
+
+    int ix_offset = 0;
+    const int sp_ix_delta = -(locals + temp_frame);
+    if (!find_frameaddr_temp_word_before_use(lines_, prologue_index, i,
+                                             lo_offset, sp_ix_delta,
+                                             ix_offset)) {
+        return false;
+    }
+
+    const size_t after = i + 3;
+    if (!straightline_overwrites_hl_before_read_allowing_sp(lines_, after))
+        return false;
+
+    lines_[i] = asm_line::parse(
+        "\tld\t" + std::to_string(ix_offset) + "(ix), " + trim(src));
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 3));
+    return true;
+}
+
+bool z80_peep::rule_dead_hl_sp_frameaddr_calc(size_t i) {
+    if (i + 1 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty())
+        return false;
+
+    std::string dst;
+    std::string src;
+    int ignored = 0;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "hl" ||
+        !parse_immediate_value(src, ignored)) {
+        return false;
+    }
+    if (lines_[i + 1].mnemonic != "add" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "hl" || trim(src) != "sp") {
+        return false;
+    }
+
+    size_t after = i + 2;
+    while (after < lines_.size() &&
+           lines_[after].label.empty() &&
+           (lines_[after].mnemonic == "inc" ||
+            lines_[after].mnemonic == "dec") &&
+           trim(lines_[after].operands) == "hl") {
+        ++after;
+    }
+
+    size_t check = after;
+    while (check < lines_.size() &&
+           !lines_[check].label.empty() &&
+           lines_[check].mnemonic.empty()) {
+        ++check;
+    }
+
+    if (!straightline_overwrites_hl_before_read_allowing_sp(lines_, check))
+        return false;
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(after));
+    return true;
+}
+
+static bool ix_slot_referenced_after(const std::vector<asm_line> &lines,
+                                     size_t start,
+                                     int offset) {
+    const std::string ref = std::to_string(offset) + "(ix)";
+    for (size_t j = start; j < lines.size(); ++j) {
+        if (lines[j].operands.find(ref) != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
+static size_t function_end_after_prologue(const std::vector<asm_line> &lines,
+                                          size_t prologue_index) {
+    for (size_t k = prologue_index + 1; k < lines.size(); ++k) {
+        int ignored_locals = 0;
+        int ignored_temp_frame = 0;
+        if (parse_frame_comment(lines[k].comment, ignored_locals,
+                                ignored_temp_frame) ||
+            is_section_directive(lines[k])) {
+            return k;
+        }
+    }
+    return lines.size();
+}
+
+static bool operand_is_ix_offset(const std::string &operand, int offset) {
+    int parsed = 0;
+    return parse_ix_ref(trim(operand), parsed) && parsed == offset;
+}
+
+static bool operands_read_ix_offset(const std::string &operands, int offset) {
+    size_t start = 0;
+    while (start <= operands.size()) {
+        const size_t comma = operands.find(',', start);
+        const size_t end = comma == std::string::npos ? operands.size() : comma;
+        if (operand_is_ix_offset(operands.substr(start, end - start), offset))
+            return true;
+        if (comma == std::string::npos)
+            break;
+        start = comma + 1;
+    }
+    return false;
+}
+
+static bool line_reads_ix_offset(const asm_line &line, int offset) {
+    if (line.mnemonic.empty())
+        return false;
+
+    if (line.mnemonic == "ld") {
+        std::string dst;
+        std::string src;
+        if (!split_ld(line.operands, dst, src))
+            return operands_read_ix_offset(line.operands, offset);
+        return operand_is_ix_offset(src, offset);
+    }
+
+    if (line.mnemonic == "inc" || line.mnemonic == "dec")
+        return operand_is_ix_offset(line.operands, offset);
+
+    return operands_read_ix_offset(line.operands, offset);
+}
+
+static bool ix_slot_read_in_function(const std::vector<asm_line> &lines,
+                                     size_t begin,
+                                     size_t end,
+                                     int offset,
+                                     size_t ignore_index) {
+    for (size_t k = begin; k < end; ++k) {
+        if (k == ignore_index)
+            continue;
+        if (line_reads_ix_offset(lines[k], offset))
+            return true;
+    }
+    return false;
+}
+
+static bool ix_slot_not_read_before_rewrite(const std::vector<asm_line> &lines,
+                                            size_t begin,
+                                            size_t end,
+                                            int offset) {
+    for (size_t k = begin; k < end; ++k) {
+        if (line_reads_ix_offset(lines[k], offset))
+            return false;
+        if (line_writes_ix_offset(lines[k], offset))
+            return true;
+    }
+    return true;
+}
+
+bool z80_peep::rule_byte_temp_zero_extend_after_test(size_t i) {
+    if (i + 5 >= lines_.size())
+        return false;
+    if (lines_[i + 1].label.empty() == false ||
+        lines_[i + 2].label.empty() == false ||
+        lines_[i + 3].label.empty() == false) {
+        return false;
+    }
+
+    std::string dst;
+    std::string src;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "a" || trim(src) != "(hl)") {
+        return false;
+    }
+
+    int temp_off = 0;
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(src) != "a" ||
+        !parse_ix_ref(trim(dst), temp_off)) {
+        return false;
+    }
+
+    if (!is_or_a_self(lines_[i + 2]))
+        return false;
+
+    std::string cc;
+    std::string target;
+    if (!split_conditional_branch_target(lines_[i + 3], cc, target))
+        return false;
+
+    size_t reload_idx = i + 4;
+    while (reload_idx < lines_.size() &&
+           lines_[reload_idx].mnemonic.empty() &&
+           !lines_[reload_idx].label.empty()) {
+        if (label_has_other_control_references(lines_,
+                                               lines_[reload_idx].label,
+                                               lines_.size())) {
+            return false;
+        }
+        ++reload_idx;
+    }
+    if (reload_idx + 1 >= lines_.size())
+        return false;
+    if (!lines_[reload_idx].label.empty() ||
+        !lines_[reload_idx + 1].label.empty()) {
+        return false;
+    }
+
+    int reload_off = 0;
+    if (lines_[reload_idx].mnemonic != "ld" ||
+        !split_ld(lines_[reload_idx].operands, dst, src) ||
+        trim(dst) != "l" ||
+        !parse_ix_ref(trim(src), reload_off) ||
+        reload_off != temp_off) {
+        return false;
+    }
+
+    if (lines_[reload_idx + 1].mnemonic != "ld" ||
+        !split_ld(lines_[reload_idx + 1].operands, dst, src) ||
+        trim(dst) != "h" ||
+        !immediate_is(trim(src), 0)) {
+        return false;
+    }
+
+    int locals = 0;
+    int temp_frame = 0;
+    size_t prologue_index = 0;
+    if (!current_function_frame(lines_, i, locals, temp_frame, prologue_index))
+        return false;
+    if (!ix_offset_in_temp_frame(temp_off, locals, temp_frame))
+        return false;
+
+    const size_t fn_end = function_end_after_prologue(lines_, prologue_index);
+    if (!ix_slot_not_read_before_rewrite(lines_, reload_idx + 2, fn_end,
+                                         temp_off)) {
+        return false;
+    }
+
+    lines_[reload_idx].operands = "l, a";
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1));
+    return true;
+}
+
+static bool is_add_a_a(const asm_line &line) {
+    if (line.mnemonic != "add")
+        return false;
+    const std::string ops = trim(line.operands);
+    return ops == "a, a" || ops == "a,a";
+}
+
+static bool is_srl_a(const asm_line &line) {
+    return line.mnemonic == "srl" && trim(line.operands) == "a";
+}
+
+bool z80_peep::rule_ix_byte_left_shift_xor_temp_elide(size_t i) {
+    if (i + 9 >= lines_.size()) return false;
+    for (size_t j = i + 1; j <= i + 9; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    std::string dst, src;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "a") {
+        return false;
+    }
+    int seed_off = 0;
+    if (!parse_ix_ref(trim(src), seed_off))
+        return false;
+    if (!is_add_a_a(lines_[i + 1]) ||
+        !is_add_a_a(lines_[i + 2]) ||
+        !is_add_a_a(lines_[i + 3])) {
+        return false;
+    }
+    if (lines_[i + 4].mnemonic != "ld" ||
+        !split_ld(lines_[i + 4].operands, dst, src) ||
+        trim(src) != "a") {
+        return false;
+    }
+    int temp_off = 0;
+    if (!parse_ix_ref(trim(dst), temp_off))
+        return false;
+    if (lines_[i + 5].mnemonic != "ld" ||
+        !split_ld(lines_[i + 5].operands, dst, src) ||
+        trim(dst) != "e") {
+        return false;
+    }
+    int reload_seed_off = 0;
+    if (!parse_ix_ref(trim(src), reload_seed_off) ||
+        reload_seed_off != seed_off) {
+        return false;
+    }
+    if (lines_[i + 6].mnemonic != "ld" ||
+        !split_ld(lines_[i + 6].operands, dst, src) ||
+        trim(dst) != "d") {
+        return false;
+    }
+    int reload_temp_off = 0;
+    if (!parse_ix_ref(trim(src), reload_temp_off) ||
+        reload_temp_off != temp_off) {
+        return false;
+    }
+    if (lines_[i + 7].mnemonic != "ld" ||
+        !split_ld(lines_[i + 7].operands, dst, src) ||
+        trim(dst) != "a" || trim(src) != "e") {
+        return false;
+    }
+    if (!is_accumulator_reg_alu(lines_[i + 8], "xor", "d"))
+        return false;
+    if (lines_[i + 9].mnemonic != "ld" ||
+        !split_ld(lines_[i + 9].operands, dst, src) ||
+        trim(src) != "a") {
+        return false;
+    }
+    int store_seed_off = 0;
+    if (!parse_ix_ref(trim(dst), store_seed_off) ||
+        store_seed_off != seed_off) {
+        return false;
+    }
+    if (ix_slot_referenced_after(lines_, i + 10, temp_off))
+        return false;
+
+    const asm_line add0 = lines_[i + 1];
+    const asm_line add1 = lines_[i + 2];
+    const asm_line add2 = lines_[i + 3];
+    const asm_line store_seed = lines_[i + 9];
+    lines_[i + 1] = asm_line::parse("\tld\te, a");
+    lines_[i + 2] = add0;
+    lines_[i + 3] = add1;
+    lines_[i + 4] = add2;
+    lines_[i + 5] = asm_line::parse("\tld\td, a");
+    lines_[i + 6] = asm_line::parse("\txor\te");
+    lines_[i + 7] = store_seed;
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 8),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 10));
+    return true;
+}
+
+bool z80_peep::rule_ix_byte_right_shift_xor_temp_elide(size_t i) {
+    if (i + 10 >= lines_.size()) return false;
+    for (size_t j = i + 1; j <= i + 10; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    std::string dst, src;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(src) != "a") {
+        return false;
+    }
+    int seed_off = 0;
+    if (!parse_ix_ref(trim(dst), seed_off))
+        return false;
+    for (size_t k = 1; k <= 5; ++k) {
+        if (!is_srl_a(lines_[i + k]))
+            return false;
+    }
+    if (lines_[i + 6].mnemonic != "ld" ||
+        !split_ld(lines_[i + 6].operands, dst, src) ||
+        trim(src) != "a") {
+        return false;
+    }
+    int temp_off = 0;
+    if (!parse_ix_ref(trim(dst), temp_off))
+        return false;
+    if (lines_[i + 7].mnemonic != "ld" ||
+        !split_ld(lines_[i + 7].operands, dst, src) ||
+        trim(dst) != "e") {
+        return false;
+    }
+    int reload_seed_off = 0;
+    if (!parse_ix_ref(trim(src), reload_seed_off) ||
+        reload_seed_off != seed_off) {
+        return false;
+    }
+    if (lines_[i + 8].mnemonic != "ld" ||
+        !split_ld(lines_[i + 8].operands, dst, src) ||
+        trim(dst) != "d") {
+        return false;
+    }
+    int reload_temp_off = 0;
+    if (!parse_ix_ref(trim(src), reload_temp_off) ||
+        reload_temp_off != temp_off) {
+        return false;
+    }
+    if (lines_[i + 9].mnemonic != "ld" ||
+        !split_ld(lines_[i + 9].operands, dst, src) ||
+        trim(dst) != "a" || trim(src) != "e") {
+        return false;
+    }
+    if (!is_accumulator_reg_alu(lines_[i + 10], "xor", "d"))
+        return false;
+    if (i + 11 >= lines_.size() || !lines_[i + 11].label.empty() ||
+        lines_[i + 11].mnemonic != "ld" ||
+        !split_ld(lines_[i + 11].operands, dst, src) ||
+        trim(src) != "a") {
+        return false;
+    }
+    int store_seed_off = 0;
+    if (!parse_ix_ref(trim(dst), store_seed_off) ||
+        store_seed_off != seed_off) {
+        return false;
+    }
+    if (ix_slot_referenced_after(lines_, i + 12, temp_off))
+        return false;
+
+    const asm_line store_seed_before_shift = lines_[i];
+    const asm_line srl0 = lines_[i + 1];
+    const asm_line srl1 = lines_[i + 2];
+    const asm_line srl2 = lines_[i + 3];
+    const asm_line srl3 = lines_[i + 4];
+    const asm_line srl4 = lines_[i + 5];
+    const asm_line store_seed_after_xor = lines_[i + 11];
+    lines_[i] = store_seed_before_shift;
+    lines_[i + 1] = asm_line::parse("\tld\te, a");
+    lines_[i + 2] = srl0;
+    lines_[i + 3] = srl1;
+    lines_[i + 4] = srl2;
+    lines_[i + 5] = srl3;
+    lines_[i + 6] = srl4;
+    lines_[i + 7] = asm_line::parse("\tld\td, a");
+    lines_[i + 8] = asm_line::parse("\txor\te");
+    lines_[i + 9] = store_seed_after_xor;
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 10),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 12));
+    return true;
+}
+
+bool z80_peep::rule_truncated_promoted_byte_xor_elide(size_t i) {
+    if (i + 24 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 24; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    auto match_ld = [&](size_t idx, const char *want_dst, const char *want_src) {
+        if (idx >= lines_.size() || lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        if (!split_ld(lines_[idx].operands, dst, src))
+            return false;
+        return trim(dst) == want_dst && trim(src) == want_src;
+    };
+    auto match_ld_ix_to_a = [&](size_t idx, int &off) {
+        if (idx >= lines_.size() || lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        if (!split_ld(lines_[idx].operands, dst, src) || trim(dst) != "a")
+            return false;
+        return parse_ix_ref(trim(src), off);
+    };
+    auto match_ld_a_to_ix = [&](size_t idx, int &off) {
+        if (idx >= lines_.size() || lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        if (!split_ld(lines_[idx].operands, dst, src) || trim(src) != "a")
+            return false;
+        return parse_ix_ref(trim(dst), off);
+    };
+    auto match_sbc_a_a = [&](size_t idx) {
+        return idx < lines_.size() && lines_[idx].mnemonic == "sbc" &&
+               (trim(lines_[idx].operands) == "a, a" ||
+                trim(lines_[idx].operands) == "a,a");
+    };
+    auto match_sign_extend_ix_byte_to_hl = [&](size_t start, int &off) {
+        return match_ld_ix_to_a(start, off) &&
+               match_ld(start + 1, "l", "a") &&
+               lines_[start + 2].mnemonic == "rlca" &&
+               match_sbc_a_a(start + 3) &&
+               match_ld(start + 4, "h", "a");
+    };
+
+    int dead_left_off = 0;
+    int right_off = 0;
+    int left_off = 0;
+    int dst_off = 0;
+    if (!match_sign_extend_ix_byte_to_hl(i, dead_left_off) ||
+        !match_sign_extend_ix_byte_to_hl(i + 5, right_off) ||
+        !match_ld(i + 10, "b", "h") ||
+        !match_ld(i + 11, "c", "l") ||
+        !match_sign_extend_ix_byte_to_hl(i + 12, left_off) ||
+        !match_ld(i + 17, "a", "l") ||
+        lines_[i + 18].mnemonic != "xor" ||
+        (trim(lines_[i + 18].operands) != "a, c" &&
+         trim(lines_[i + 18].operands) != "a,c") ||
+        !match_ld(i + 19, "l", "a") ||
+        !match_ld(i + 20, "a", "h") ||
+        lines_[i + 21].mnemonic != "xor" ||
+        (trim(lines_[i + 21].operands) != "a, b" &&
+         trim(lines_[i + 21].operands) != "a,b") ||
+        !match_ld(i + 22, "h", "a") ||
+        !match_ld(i + 23, "a", "l") ||
+        !match_ld_a_to_ix(i + 24, dst_off)) {
+        return false;
+    }
+    if (dead_left_off != left_off)
+        return false;
+    const std::string left_ref = std::to_string(left_off) + "(ix)";
+    const std::string right_ref = std::to_string(right_off) + "(ix)";
+    const std::string dst_ref = std::to_string(dst_off) + "(ix)";
+    lines_[i] = asm_line::parse("\tld\ta, " + left_ref);
+    lines_[i + 1] = asm_line::parse("\txor\ta, " + right_ref);
+    lines_[i + 2] = asm_line::parse("\tld\t" + dst_ref + ", a");
+    lines_[i + 3] = asm_line::parse("\tld\tl, a");
+    lines_[i + 4] = asm_line::parse("\trlca");
+    lines_[i + 5] = asm_line::parse("\tsbc\ta, a");
+    lines_[i + 6] = asm_line::parse("\tld\th, a");
+    lines_[i + 7] = asm_line::parse("\tor\ta, a");
+    lines_[i + 8] = asm_line::parse("\tld\ta, l");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 9),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 25));
+    return true;
+}
+
+bool z80_peep::rule_ix_word_temp_switch_key_de_direct(size_t i) {
+    if (i + 7 >= lines_.size())
+        return false;
+
+    std::vector<size_t> pos;
+    pos.reserve(8);
+    for (size_t j = i; j < lines_.size() && pos.size() < 8; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+        if (lines_[j].mnemonic.empty())
+            continue;
+        pos.push_back(j);
+    }
+    if (pos.size() < 8 || pos[0] != i || pos[1] != i + 1)
+        return false;
+
+    auto match_ld = [&](size_t idx, const char *want_dst, const char *want_src) {
+        if (idx >= lines_.size() || lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        if (!split_ld(lines_[idx].operands, dst, src))
+            return false;
+        return trim(dst) == want_dst && trim(src) == want_src;
+    };
+    auto parse_ld_ix_dst = [&](size_t idx, const char *want_src, int &off) {
+        if (idx >= lines_.size() || lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        if (!split_ld(lines_[idx].operands, dst, src) || trim(src) != want_src)
+            return false;
+        return parse_ix_ref(trim(dst), off);
+    };
+    auto parse_ld_ix_src = [&](size_t idx, const char *want_dst, int &off) {
+        if (idx >= lines_.size() || lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        if (!split_ld(lines_[idx].operands, dst, src) || trim(dst) != want_dst)
+            return false;
+        return parse_ix_ref(trim(src), off);
+    };
+
+    int temp_lo = 0;
+    int temp_hi = 0;
+    int reload_lo = 0;
+    int reload_hi = 0;
+    if (!parse_ld_ix_dst(pos[0], "e", temp_lo) ||
+        !parse_ld_ix_dst(pos[1], "d", temp_hi) ||
+        !parse_ld_ix_src(pos[2], "l", reload_lo) ||
+        !parse_ld_ix_src(pos[3], "h", reload_hi) ||
+        reload_lo != temp_lo ||
+        reload_hi != temp_hi ||
+        !match_ld(pos[4], "a", "h") ||
+        !is_or_a_self(lines_[pos[5]]) ||
+        !match_ld(pos[7], "a", "l")) {
+        return false;
+    }
+
+    std::string cc;
+    std::string target;
+    if (!split_conditional_branch_target(lines_[pos[6]], cc, target) ||
+        cc != "nz") {
+        return false;
+    }
+
+    int locals = 0;
+    int temp_frame = 0;
+    size_t prologue_index = 0;
+    if (!current_function_frame(lines_, i, locals, temp_frame, prologue_index))
+        return false;
+    if (!ix_offset_in_temp_frame(temp_lo, locals, temp_frame) ||
+        !ix_offset_in_temp_frame(temp_hi, locals, temp_frame)) {
+        return false;
+    }
+    const size_t fn_end = function_end_after_prologue(lines_, prologue_index);
+    if (!ix_slot_not_read_before_rewrite(lines_, pos[7] + 1, fn_end, temp_lo) ||
+        !ix_slot_not_read_before_rewrite(lines_, pos[7] + 1, fn_end, temp_hi)) {
+        return false;
+    }
+
+    lines_[i] = asm_line::parse("\tld\ta, d");
+    lines_[i + 1] = lines_[pos[5]];
+    lines_[i + 2] = lines_[pos[6]];
+    lines_[i + 3] = asm_line::parse("\tld\ta, e");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 4),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(pos[7] + 1));
+    return true;
+}
+
+bool z80_peep::rule_de_word_temp_reload_to_hl_stack_preserve(size_t i) {
+    if (i + 4 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty() ||
+        lines_[i].mnemonic != "ld" || lines_[i + 1].mnemonic != "ld") {
+        return false;
+    }
+
+    std::string dst;
+    std::string src;
+    int temp_lo = 0;
+    int temp_hi = 0;
+    if (!split_ld(lines_[i].operands, dst, src) ||
+        trim(src) != "e" ||
+        !parse_ix_ref(trim(dst), temp_lo) ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(src) != "d" ||
+        !parse_ix_ref(trim(dst), temp_hi)) {
+        return false;
+    }
+
+    int locals = 0;
+    int temp_frame = 0;
+    size_t prologue_index = 0;
+    if (!current_function_frame(lines_, i, locals, temp_frame, prologue_index))
+        return false;
+    if (!ix_offset_in_temp_frame(temp_lo, locals, temp_frame) ||
+        !ix_offset_in_temp_frame(temp_hi, locals, temp_frame)) {
+        return false;
+    }
+    const size_t fn_end = function_end_after_prologue(lines_, prologue_index);
+
+    auto span_preserves_sp = [&](const asm_line &line) {
+        if (line.mnemonic.empty())
+            return true;
+        if (!line.label.empty())
+            return false;
+        if (!line.mnemonic.empty() && line.mnemonic[0] == '.')
+            return line.mnemonic == ".globl" || line.mnemonic == ".global";
+        if (line.mnemonic == "push" || line.mnemonic == "pop" ||
+            line.mnemonic == "call" || line.mnemonic == "ret" ||
+            line.mnemonic == "rst" || line.mnemonic == "jp" ||
+            line.mnemonic == "jr" || line.mnemonic == "djnz") {
+            return false;
+        }
+        return line.operands.find("sp") == std::string::npos;
+    };
+
+    size_t reload = lines_.size();
+    const size_t end = std::min(fn_end, i + 48);
+    for (size_t k = i + 2; k + 1 < end; ++k) {
+        if (lines_[k].mnemonic == "ld" &&
+            lines_[k + 1].mnemonic == "ld" &&
+            lines_[k + 1].label.empty()) {
+            std::string d0, s0, d1, s1;
+            int reload_lo = 0;
+            int reload_hi = 0;
+            if (split_ld(lines_[k].operands, d0, s0) &&
+                split_ld(lines_[k + 1].operands, d1, s1) &&
+                trim(d0) == "l" &&
+                trim(d1) == "h" &&
+                parse_ix_ref(trim(s0), reload_lo) &&
+                parse_ix_ref(trim(s1), reload_hi) &&
+                reload_lo == temp_lo &&
+                reload_hi == temp_hi) {
+                reload = k;
+                break;
+            }
+        }
+
+        if (line_reads_ix_offset(lines_[k], temp_lo) ||
+            line_reads_ix_offset(lines_[k], temp_hi) ||
+            line_writes_ix_offset(lines_[k], temp_lo) ||
+            line_writes_ix_offset(lines_[k], temp_hi) ||
+            !span_preserves_sp(lines_[k])) {
+            return false;
+        }
+    }
+    if (reload == lines_.size())
+        return false;
+
+    if (!ix_slot_not_read_before_rewrite(lines_, reload + 2, fn_end, temp_lo) ||
+        !ix_slot_not_read_before_rewrite(lines_, reload + 2, fn_end, temp_hi)) {
+        return false;
+    }
+
+    lines_[i] = asm_line::parse("\tpush\tde");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1));
+    const size_t adjusted_reload = reload - 1;
+    lines_[adjusted_reload] = asm_line::parse("\tpop\thl");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(adjusted_reload + 1));
+    return true;
+}
+
+bool z80_peep::rule_de_word_temp_reload_after_address_calc_elide(size_t i) {
+    if (i + 5 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty() ||
+        lines_[i].mnemonic != "ld" || lines_[i + 1].mnemonic != "ld") {
+        return false;
+    }
+
+    std::string dst;
+    std::string src;
+    int temp_lo = 0;
+    int temp_hi = 0;
+    if (!split_ld(lines_[i].operands, dst, src) ||
+        trim(src) != "e" ||
+        !parse_ix_ref(trim(dst), temp_lo) ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(src) != "d" ||
+        !parse_ix_ref(trim(dst), temp_hi)) {
+        return false;
+    }
+
+    int locals = 0;
+    int temp_frame = 0;
+    size_t prologue_index = 0;
+    if (!current_function_frame(lines_, i, locals, temp_frame, prologue_index))
+        return false;
+    if (!ix_offset_in_temp_frame(temp_lo, locals, temp_frame) ||
+        !ix_offset_in_temp_frame(temp_hi, locals, temp_frame)) {
+        return false;
+    }
+    const size_t fn_end = function_end_after_prologue(lines_, prologue_index);
+
+    size_t reload = lines_.size();
+    const size_t end = std::min(lines_.size(), i + 18);
+    for (size_t j = i + 2; j + 1 < end; ++j) {
+        if (lines_[j].mnemonic.empty())
+            continue;
+        if (!lines_[j].label.empty())
+            return false;
+
+        std::string d0, s0, d1, s1;
+        int reload_lo = 0;
+        int reload_hi = 0;
+        if (lines_[j].mnemonic == "ld" &&
+            lines_[j + 1].mnemonic == "ld" &&
+            lines_[j + 1].label.empty() &&
+            split_ld(lines_[j].operands, d0, s0) &&
+            split_ld(lines_[j + 1].operands, d1, s1) &&
+            trim(d0) == "e" &&
+            trim(d1) == "d" &&
+            parse_ix_ref(trim(s0), reload_lo) &&
+            parse_ix_ref(trim(s1), reload_hi) &&
+            reload_lo == temp_lo &&
+            reload_hi == temp_hi) {
+            reload = j;
+            break;
+        }
+
+        if (!line_preserves_pair_and_sp(lines_[j], "de", 'e', 'd'))
+            return false;
+    }
+    if (reload == lines_.size())
+        return false;
+
+    if (!ix_slot_not_read_before_rewrite(lines_, reload + 2, fn_end, temp_lo) ||
+        !ix_slot_not_read_before_rewrite(lines_, reload + 2, fn_end, temp_hi)) {
+        return false;
+    }
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(reload),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(reload + 2));
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 2));
+    return true;
+}
+
+bool z80_peep::rule_hl_word_temp_reload_after_address_calc_elide(size_t i) {
+    if (i + 9 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty() ||
+        lines_[i].mnemonic != "ld" || lines_[i + 1].mnemonic != "ld") {
+        return false;
+    }
+
+    std::string dst;
+    std::string src;
+    int temp_lo = 0;
+    int temp_hi = 0;
+    if (!split_ld(lines_[i].operands, dst, src) ||
+        trim(src) != "l" ||
+        !parse_ix_ref(trim(dst), temp_lo) ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(src) != "h" ||
+        !parse_ix_ref(trim(dst), temp_hi)) {
+        return false;
+    }
+
+    int locals = 0;
+    int temp_frame = 0;
+    size_t prologue_index = 0;
+    if (!current_function_frame(lines_, i, locals, temp_frame, prologue_index))
+        return false;
+    if (!ix_offset_in_temp_frame(temp_lo, locals, temp_frame) ||
+        !ix_offset_in_temp_frame(temp_hi, locals, temp_frame)) {
+        return false;
+    }
+
+    size_t p = i + 2;
+    int index_lo = 0;
+    int index_hi = 0;
+    if (p + 1 >= lines_.size() ||
+        !lines_[p].label.empty() ||
+        !lines_[p + 1].label.empty() ||
+        lines_[p].mnemonic != "ld" ||
+        lines_[p + 1].mnemonic != "ld" ||
+        !split_ld(lines_[p].operands, dst, src) ||
+        trim(dst) != "l" ||
+        !parse_ix_ref(trim(src), index_lo) ||
+        !split_ld(lines_[p + 1].operands, dst, src) ||
+        trim(dst) != "h" ||
+        !parse_ix_ref(trim(src), index_hi)) {
+        return false;
+    }
+    p += 2;
+
+    if (p < lines_.size() &&
+        (lines_[p].mnemonic == "inc" || lines_[p].mnemonic == "dec") &&
+        trim(lines_[p].operands) == "hl") {
+        if (!lines_[p].label.empty())
+            return false;
+        ++p;
+    }
+
+    if (p + 1 < lines_.size() &&
+        lines_[p].mnemonic == "ld" &&
+        lines_[p + 1].mnemonic == "ld" &&
+        lines_[p].label.empty() &&
+        lines_[p + 1].label.empty()) {
+        std::string d0, s0, d1, s1;
+        int write_lo = 0;
+        int write_hi = 0;
+        if (split_ld(lines_[p].operands, d0, s0) &&
+            split_ld(lines_[p + 1].operands, d1, s1) &&
+            parse_ix_ref(trim(d0), write_lo) &&
+            parse_ix_ref(trim(d1), write_hi) &&
+            write_lo == index_lo &&
+            write_hi == index_hi &&
+            trim(s0) == "l" &&
+            trim(s1) == "h") {
+            p += 2;
+        }
+    }
+
+    if (p + 7 >= lines_.size())
+        return false;
+    const size_t add_scale_pos = p;
+    const size_t base_pos = p + 1;
+    const size_t add_base_pos = p + 2;
+    const size_t reload_lo_pos = p + 3;
+    const size_t reload_hi_pos = p + 4;
+    const size_t store_lo_pos = p + 5;
+    const size_t inc_pos = p + 6;
+    const size_t store_hi_pos = p + 7;
+    for (size_t j = i; j <= store_hi_pos; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    const std::string scale_ops = trim(lines_[add_scale_pos].operands);
+    if (lines_[add_scale_pos].mnemonic != "add" ||
+        (scale_ops != "hl, hl" && scale_ops != "hl,hl")) {
+        return false;
+    }
+
+    std::string base_dst;
+    std::string base_src;
+    if (lines_[base_pos].mnemonic != "ld" ||
+        !split_ld(lines_[base_pos].operands, base_dst, base_src)) {
+        return false;
+    }
+    base_dst = trim(base_dst);
+    base_src = trim(base_src);
+    if ((base_dst != "de" && base_dst != "bc") ||
+        (!is_immediate_operand(base_src) && !is_numeric_literal(base_src))) {
+        return false;
+    }
+
+    const std::string add_base_ops = trim(lines_[add_base_pos].operands);
+    if (lines_[add_base_pos].mnemonic != "add" ||
+        !((base_dst == "de" &&
+           (add_base_ops == "hl, de" || add_base_ops == "hl,de")) ||
+          (base_dst == "bc" &&
+           (add_base_ops == "hl, bc" || add_base_ops == "hl,bc")))) {
+        return false;
+    }
+
+    int reload_lo = 0;
+    int reload_hi = 0;
+    if (lines_[reload_lo_pos].mnemonic != "ld" ||
+        !split_ld(lines_[reload_lo_pos].operands, dst, src) ||
+        trim(dst) != "e" ||
+        !parse_ix_ref(trim(src), reload_lo) ||
+        reload_lo != temp_lo ||
+        lines_[reload_hi_pos].mnemonic != "ld" ||
+        !split_ld(lines_[reload_hi_pos].operands, dst, src) ||
+        trim(dst) != "d" ||
+        !parse_ix_ref(trim(src), reload_hi) ||
+        reload_hi != temp_hi) {
+        return false;
+    }
+
+    auto match_hl_store = [&](const asm_line &line, const char *want_src) {
+        if (line.mnemonic != "ld")
+            return false;
+        std::string store_dst;
+        std::string store_src;
+        if (!split_ld(line.operands, store_dst, store_src))
+            return false;
+        return trim(store_dst) == "(hl)" && trim(store_src) == want_src;
+    };
+
+    if (!match_hl_store(lines_[store_lo_pos], "e") ||
+        lines_[inc_pos].mnemonic != "inc" ||
+        trim(lines_[inc_pos].operands) != "hl" ||
+        !match_hl_store(lines_[store_hi_pos], "d")) {
+        return false;
+    }
+
+    const size_t fn_end = function_end_after_prologue(lines_, prologue_index);
+    if (!ix_slot_not_read_before_rewrite(lines_, store_hi_pos + 1, fn_end, temp_lo) ||
+        !ix_slot_not_read_before_rewrite(lines_, store_hi_pos + 1, fn_end, temp_hi)) {
+        return false;
+    }
+    if (base_dst == "de" &&
+        !path_overwrites_bc_before_read_or_call(lines_, store_hi_pos + 1)) {
+        return false;
+    }
+
+    std::vector<asm_line> repl;
+    repl.reserve(store_hi_pos - i + 1);
+    repl.push_back(asm_line::parse("\tex\tde, hl"));
+    for (size_t j = i + 2; j <= add_scale_pos; ++j)
+        repl.push_back(lines_[j]);
+    repl.push_back(asm_line::parse("\tld\tbc, " + base_src));
+    repl.push_back(asm_line::parse("\tadd\thl, bc"));
+    repl.push_back(lines_[store_lo_pos]);
+    repl.push_back(lines_[inc_pos]);
+    repl.push_back(lines_[store_hi_pos]);
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(store_hi_pos + 1));
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                  repl.begin(), repl.end());
+    return true;
+}
+
+bool z80_peep::rule_ix_scaled_offset_temp_elide(size_t i) {
+    if (i + 9 >= lines_.size()) return false;
+
+    for (size_t j = i + 1; j <= i + 9; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    std::string dst, src;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "l") {
+        return false;
+    }
+    int index_off = 0;
+    if (!parse_ix_ref(trim(src), index_off))
+        return false;
+
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "h" || !immediate_is(trim(src), 0)) {
+        return false;
+    }
+
+    const std::string scale_add_ops = trim(lines_[i + 2].operands);
+    if (lines_[i + 2].mnemonic != "add" ||
+        (scale_add_ops != "hl, hl" && scale_add_ops != "hl,hl")) {
+        return false;
+    }
+
+    std::string store_lo_dst, store_lo_src;
+    std::string store_hi_dst, store_hi_src;
+    if (lines_[i + 3].mnemonic != "ld" ||
+        !split_ld(lines_[i + 3].operands, store_lo_dst, store_lo_src) ||
+        trim(store_lo_src) != "l") {
+        return false;
+    }
+    if (lines_[i + 4].mnemonic != "ld" ||
+        !split_ld(lines_[i + 4].operands, store_hi_dst, store_hi_src) ||
+        trim(store_hi_src) != "h") {
+        return false;
+    }
+    int temp_lo_off = 0;
+    int temp_hi_off = 0;
+    if (!parse_ix_ref(trim(store_lo_dst), temp_lo_off) ||
+        !parse_ix_ref(trim(store_hi_dst), temp_hi_off)) {
+        return false;
+    }
+
+    std::string base_lo_dst, base_lo_src;
+    std::string base_hi_dst, base_hi_src;
+    if (lines_[i + 5].mnemonic != "ld" ||
+        !split_ld(lines_[i + 5].operands, base_lo_dst, base_lo_src) ||
+        trim(base_lo_dst) != "l") {
+        return false;
+    }
+    if (lines_[i + 6].mnemonic != "ld" ||
+        !split_ld(lines_[i + 6].operands, base_hi_dst, base_hi_src) ||
+        trim(base_hi_dst) != "h") {
+        return false;
+    }
+    int base_lo_off = 0;
+    int base_hi_off = 0;
+    if (!parse_ix_ref(trim(base_lo_src), base_lo_off) ||
+        !parse_ix_ref(trim(base_hi_src), base_hi_off)) {
+        return false;
+    }
+    (void)index_off;
+    (void)base_lo_off;
+    (void)base_hi_off;
+
+    std::string reload_lo_dst, reload_lo_src;
+    std::string reload_hi_dst, reload_hi_src;
+    if (lines_[i + 7].mnemonic != "ld" ||
+        !split_ld(lines_[i + 7].operands, reload_lo_dst, reload_lo_src) ||
+        trim(reload_lo_dst) != "e") {
+        return false;
+    }
+    if (lines_[i + 8].mnemonic != "ld" ||
+        !split_ld(lines_[i + 8].operands, reload_hi_dst, reload_hi_src) ||
+        trim(reload_hi_dst) != "d") {
+        return false;
+    }
+    int reload_lo_off = 0;
+    int reload_hi_off = 0;
+    if (!parse_ix_ref(trim(reload_lo_src), reload_lo_off) ||
+        !parse_ix_ref(trim(reload_hi_src), reload_hi_off) ||
+        reload_lo_off != temp_lo_off ||
+        reload_hi_off != temp_hi_off) {
+        return false;
+    }
+
+    const std::string final_add_ops = trim(lines_[i + 9].operands);
+    if (lines_[i + 9].mnemonic != "add" ||
+        (final_add_ops != "hl, de" && final_add_ops != "hl,de")) {
+        return false;
+    }
+
+    const std::string temp_lo_ref = std::to_string(temp_lo_off) + "(ix)";
+    const std::string temp_hi_ref = std::to_string(temp_hi_off) + "(ix)";
+    for (size_t j = i + 10; j < lines_.size(); ++j) {
+        if (lines_[j].operands.find(temp_lo_ref) != std::string::npos ||
+            lines_[j].operands.find(temp_hi_ref) != std::string::npos) {
+            return false;
+        }
+    }
+
+    const asm_line base_lo = lines_[i + 5];
+    const asm_line base_hi = lines_[i + 6];
+    const asm_line final_add = lines_[i + 9];
+    lines_[i + 3] = asm_line::parse("\tex\tde, hl");
+    lines_[i + 4] = base_lo;
+    lines_[i + 5] = base_hi;
+    lines_[i + 6] = final_add;
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 7),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 10));
+    return true;
+}
+
+bool z80_peep::rule_ix_scaled_offset_immediate_base_elide(size_t i) {
+    if (i + 9 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 9; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    std::string dst, src;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "l") {
+        return false;
+    }
+    int index_lo_off = 0;
+    if (!parse_ix_ref(trim(src), index_lo_off))
+        return false;
+
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "h") {
+        return false;
+    }
+    int index_hi_off = 0;
+    if (!parse_ix_ref(trim(src), index_hi_off))
+        return false;
+    (void)index_lo_off;
+    (void)index_hi_off;
+
+    size_t scale_pos = i + 2;
+    if (lines_[scale_pos].mnemonic == "inc" || lines_[scale_pos].mnemonic == "dec") {
+        if (trim(lines_[scale_pos].operands) != "hl")
+            return false;
+        ++scale_pos;
+        if (i + 10 >= lines_.size())
+            return false;
+        if (!lines_[scale_pos].label.empty())
+            return false;
+    }
+
+    const std::string scale_add_ops = trim(lines_[scale_pos].operands);
+    if (lines_[scale_pos].mnemonic != "add" ||
+        (scale_add_ops != "hl, hl" && scale_add_ops != "hl,hl")) {
+        return false;
+    }
+
+    const size_t store_lo_pos = scale_pos + 1;
+    const size_t store_hi_pos = scale_pos + 2;
+    const size_t base_pos = scale_pos + 3;
+    const size_t reload_lo_pos = scale_pos + 4;
+    const size_t reload_hi_pos = scale_pos + 5;
+    const size_t final_add_pos = scale_pos + 6;
+    if (final_add_pos >= lines_.size())
+        return false;
+    for (size_t j = store_lo_pos; j <= final_add_pos; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    std::string store_lo_dst, store_lo_src;
+    std::string store_hi_dst, store_hi_src;
+    if (lines_[store_lo_pos].mnemonic != "ld" ||
+        !split_ld(lines_[store_lo_pos].operands, store_lo_dst, store_lo_src) ||
+        trim(store_lo_src) != "l") {
+        return false;
+    }
+    if (lines_[store_hi_pos].mnemonic != "ld" ||
+        !split_ld(lines_[store_hi_pos].operands, store_hi_dst, store_hi_src) ||
+        trim(store_hi_src) != "h") {
+        return false;
+    }
+    int temp_lo_off = 0;
+    int temp_hi_off = 0;
+    if (!parse_ix_ref(trim(store_lo_dst), temp_lo_off) ||
+        !parse_ix_ref(trim(store_hi_dst), temp_hi_off)) {
+        return false;
+    }
+
+    int locals = 0;
+    int temp_frame = 0;
+    size_t prologue_index = 0;
+    if (!current_function_frame(lines_, i, locals, temp_frame, prologue_index))
+        return false;
+    if (!ix_offset_in_temp_frame(temp_lo_off, locals, temp_frame) ||
+        !ix_offset_in_temp_frame(temp_hi_off, locals, temp_frame)) {
+        return false;
+    }
+
+    std::string base_dst, base_src;
+    if (lines_[base_pos].mnemonic != "ld" ||
+        !split_ld(lines_[base_pos].operands, base_dst, base_src) ||
+        trim(base_dst) != "hl") {
+        return false;
+    }
+    base_src = trim(base_src);
+    if (!is_immediate_operand(base_src) && !is_numeric_literal(base_src))
+        return false;
+
+    std::string reload_lo_dst, reload_lo_src;
+    std::string reload_hi_dst, reload_hi_src;
+    if (lines_[reload_lo_pos].mnemonic != "ld" ||
+        !split_ld(lines_[reload_lo_pos].operands, reload_lo_dst, reload_lo_src) ||
+        trim(reload_lo_dst) != "e") {
+        return false;
+    }
+    if (lines_[reload_hi_pos].mnemonic != "ld" ||
+        !split_ld(lines_[reload_hi_pos].operands, reload_hi_dst, reload_hi_src) ||
+        trim(reload_hi_dst) != "d") {
+        return false;
+    }
+    int reload_lo_off = 0;
+    int reload_hi_off = 0;
+    if (!parse_ix_ref(trim(reload_lo_src), reload_lo_off) ||
+        !parse_ix_ref(trim(reload_hi_src), reload_hi_off) ||
+        reload_lo_off != temp_lo_off ||
+        reload_hi_off != temp_hi_off) {
+        return false;
+    }
+
+    const std::string final_add_ops = trim(lines_[final_add_pos].operands);
+    if (lines_[final_add_pos].mnemonic != "add" ||
+        (final_add_ops != "hl, de" && final_add_ops != "hl,de")) {
+        return false;
+    }
+
+    const std::string temp_lo_ref = std::to_string(temp_lo_off) + "(ix)";
+    const std::string temp_hi_ref = std::to_string(temp_hi_off) + "(ix)";
+    for (size_t j = final_add_pos + 1; j < lines_.size(); ++j) {
+        if (lines_[j].operands.find(temp_lo_ref) != std::string::npos ||
+            lines_[j].operands.find(temp_hi_ref) != std::string::npos) {
+            return false;
+        }
+    }
+
+    lines_[store_lo_pos] = asm_line::parse("\tld\tde, " + base_src);
+    lines_[store_hi_pos] = asm_line::parse("\tadd\thl, de");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(base_pos),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(final_add_pos + 1));
+    return true;
+}
+
+bool z80_peep::rule_de_scaled_offset_immediate_base_elide(size_t i) {
+    if (i + 10 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 10; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    auto match_ld = [&](size_t idx, const char *want_dst, const char *want_src) {
+        if (idx >= lines_.size() || lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        if (!split_ld(lines_[idx].operands, dst, src))
+            return false;
+        return trim(dst) == want_dst && trim(src) == want_src;
+    };
+
+    if (!match_ld(i, "b", "d") ||
+        !match_ld(i + 1, "c", "e") ||
+        !match_ld(i + 2, "h", "b") ||
+        !match_ld(i + 3, "l", "c")) {
+        return false;
+    }
+
+    const std::string scale_add_ops = trim(lines_[i + 4].operands);
+    if (lines_[i + 4].mnemonic != "add" ||
+        (scale_add_ops != "hl, hl" && scale_add_ops != "hl,hl")) {
+        return false;
+    }
+
+    std::string dst;
+    std::string src;
+    int temp_lo_off = 0;
+    int temp_hi_off = 0;
+    if (lines_[i + 5].mnemonic != "ld" ||
+        !split_ld(lines_[i + 5].operands, dst, src) ||
+        trim(src) != "l" ||
+        !parse_ix_ref(trim(dst), temp_lo_off)) {
+        return false;
+    }
+    if (lines_[i + 6].mnemonic != "ld" ||
+        !split_ld(lines_[i + 6].operands, dst, src) ||
+        trim(src) != "h" ||
+        !parse_ix_ref(trim(dst), temp_hi_off)) {
+        return false;
+    }
+
+    int locals = 0;
+    int temp_frame = 0;
+    size_t prologue_index = 0;
+    if (!current_function_frame(lines_, i, locals, temp_frame, prologue_index))
+        return false;
+    if (!ix_offset_in_temp_frame(temp_lo_off, locals, temp_frame) ||
+        !ix_offset_in_temp_frame(temp_hi_off, locals, temp_frame)) {
+        return false;
+    }
+
+    std::string base_dst;
+    std::string base_src;
+    if (lines_[i + 7].mnemonic != "ld" ||
+        !split_ld(lines_[i + 7].operands, base_dst, base_src) ||
+        trim(base_dst) != "hl") {
+        return false;
+    }
+    base_src = trim(base_src);
+    if (!is_immediate_operand(base_src) && !is_numeric_literal(base_src))
+        return false;
+
+    int reload_lo_off = 0;
+    int reload_hi_off = 0;
+    if (lines_[i + 8].mnemonic != "ld" ||
+        !split_ld(lines_[i + 8].operands, dst, src) ||
+        trim(dst) != "e" ||
+        !parse_ix_ref(trim(src), reload_lo_off) ||
+        reload_lo_off != temp_lo_off) {
+        return false;
+    }
+    if (lines_[i + 9].mnemonic != "ld" ||
+        !split_ld(lines_[i + 9].operands, dst, src) ||
+        trim(dst) != "d" ||
+        !parse_ix_ref(trim(src), reload_hi_off) ||
+        reload_hi_off != temp_hi_off) {
+        return false;
+    }
+
+    const std::string final_add_ops = trim(lines_[i + 10].operands);
+    if (lines_[i + 10].mnemonic != "add" ||
+        (final_add_ops != "hl, de" && final_add_ops != "hl,de")) {
+        return false;
+    }
+
+    const size_t fn_end = function_end_after_prologue(lines_, prologue_index);
+    if (!ix_slot_not_read_before_rewrite(lines_, i + 11, fn_end, temp_lo_off) ||
+        !ix_slot_not_read_before_rewrite(lines_, i + 11, fn_end, temp_hi_off)) {
+        return false;
+    }
+    auto de_dead_before_read = [&](size_t start) {
+        if (pair_value_dead_or_call_or_modern_return_before_read(
+                lines_, start, "de", 'e', 'd')) {
+            return true;
+        }
+
+        bool e_overwritten = false;
+        bool d_overwritten = false;
+        const size_t end = std::min(lines_.size(), start + 12);
+        for (size_t k = start; k < end; ++k) {
+            const asm_line &line = lines_[k];
+            if (line.mnemonic.empty())
+                continue;
+            if (!line.label.empty())
+                return false;
+
+            if (line.mnemonic == "ld") {
+                std::string ld_dst;
+                std::string ld_src;
+                if (split_ld(line.operands, ld_dst, ld_src)) {
+                    ld_dst = trim(ld_dst);
+                    ld_src = trim(ld_src);
+                    if ((ld_dst == "e" || ld_dst == "d") &&
+                        !operand_mentions_pair_or_bytes(ld_src, "de", 'e', 'd')) {
+                        if (ld_dst == "e")
+                            e_overwritten = true;
+                        else
+                            d_overwritten = true;
+                        if (e_overwritten && d_overwritten)
+                            return true;
+                        continue;
+                    }
+                }
+            }
+
+            if (operand_mentions_pair_or_bytes(line.operands, "de", 'e', 'd'))
+                return false;
+            if (!line_preserves_pair_value(line, "de", 'e', 'd'))
+                return false;
+        }
+        return false;
+    };
+
+    if (!path_overwrites_bc_before_read_or_call(lines_, i + 11))
+        return false;
+    if (!de_dead_before_read(i + 11)) {
+        return false;
+    }
+
+    lines_[i] = asm_line::parse("\tld\th, d");
+    lines_[i + 1] = asm_line::parse("\tld\tl, e");
+    lines_[i + 2] = lines_[i + 4];
+    lines_[i + 3] = asm_line::parse("\tld\tde, " + base_src);
+    lines_[i + 4] = lines_[i + 10];
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 5),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 11));
+    return true;
+}
+
+bool z80_peep::rule_ix_pointer_scan_temp_to_hl_loop(size_t i) {
+    if (i + 12 >= lines_.size())
+        return false;
+    for (size_t j = i; j <= i + 3; ++j) {
+        if (!lines_[j].label.empty() || lines_[j].mnemonic != "ld")
+            return false;
+    }
+
+    std::string dst, src;
+    int src_lo = 0, src_hi = 0, tmp_lo = 0, tmp_hi = 0;
+    if (!split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "l" ||
+        !parse_ix_ref(trim(src), src_lo)) {
+        return false;
+    }
+    if (!split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "h" ||
+        !parse_ix_ref(trim(src), src_hi) ||
+        src_hi != src_lo + 1) {
+        return false;
+    }
+    if (!split_ld(lines_[i + 2].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), tmp_lo) ||
+        trim(src) != "l") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 3].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), tmp_hi) ||
+        tmp_hi != tmp_lo + 1 ||
+        trim(src) != "h") {
+        return false;
+    }
+
+    const asm_line &loop_label = lines_[i + 4];
+    if (loop_label.label.empty() || !loop_label.mnemonic.empty())
+        return false;
+    const std::string loop = loop_label.label;
+
+    if (!lines_[i + 5].label.empty() || lines_[i + 5].mnemonic != "ld" ||
+        !split_ld(lines_[i + 5].operands, dst, src) ||
+        trim(dst) != "l" ||
+        !operand_is_ix_offset(trim(src), tmp_lo)) {
+        return false;
+    }
+    if (!lines_[i + 6].label.empty() || lines_[i + 6].mnemonic != "ld" ||
+        !split_ld(lines_[i + 6].operands, dst, src) ||
+        trim(dst) != "h" ||
+        !operand_is_ix_offset(trim(src), tmp_hi)) {
+        return false;
+    }
+    if (!lines_[i + 7].label.empty() ||
+        lines_[i + 7].mnemonic != "ld" ||
+        trim(lines_[i + 7].operands) != "a, (hl)") {
+        return false;
+    }
+    if (!lines_[i + 8].label.empty() ||
+        lines_[i + 8].mnemonic != "or" ||
+        trim(lines_[i + 8].operands) != "a, a") {
+        return false;
+    }
+
+    std::string cc, exit_label;
+    if (!split_conditional_branch_target(lines_[i + 9], cc, exit_label) ||
+        cc != "z") {
+        return false;
+    }
+
+    size_t inc_idx = lines_.size();
+    const size_t scan_end = std::min(lines_.size(), i + 64);
+    for (size_t k = i + 10; k + 4 < scan_end; ++k) {
+        if (lines_[k].mnemonic == "inc" &&
+            operand_is_ix_offset(lines_[k].operands, tmp_lo) &&
+            lines_[k + 1].label.empty() &&
+            lines_[k + 1].mnemonic == "jr") {
+            std::string inc_cc, carry_label;
+            if (!split_conditional_branch_target(lines_[k + 1],
+                                                 inc_cc, carry_label) ||
+                inc_cc != "nz") {
+                continue;
+            }
+            if (!lines_[k + 2].label.empty() ||
+                lines_[k + 2].mnemonic != "inc" ||
+                !operand_is_ix_offset(lines_[k + 2].operands, tmp_hi)) {
+                continue;
+            }
+            if (lines_[k + 3].label != carry_label ||
+                !lines_[k + 3].mnemonic.empty()) {
+                continue;
+            }
+            if (label_has_other_control_references(lines_, carry_label, k + 1))
+                continue;
+            std::string back_target;
+            if (!parse_unconditional_jump(lines_[k + 4], back_target) ||
+                back_target != loop) {
+                continue;
+            }
+            inc_idx = k;
+            break;
+        }
+    }
+    if (inc_idx == lines_.size())
+        return false;
+    if (label_has_other_control_references(lines_, loop, inc_idx + 4))
+        return false;
+
+    const size_t exit_idx = find_label_index(lines_, exit_label);
+    if (exit_idx != inc_idx + 5)
+        return false;
+
+    for (size_t k = i + 10; k < inc_idx; ++k) {
+        const asm_line &line = lines_[k];
+        if (!line.label.empty() && line.mnemonic.empty())
+            continue;
+        if (!line_preserves_pair_value(line, "hl", 'l', 'h'))
+            return false;
+        if (line_reads_ix_offset(line, tmp_lo) ||
+            line_reads_ix_offset(line, tmp_hi) ||
+            line_writes_ix_offset(line, tmp_lo) ||
+            line_writes_ix_offset(line, tmp_hi)) {
+            return false;
+        }
+    }
+
+    int locals = 0, temp_frame = 0;
+    size_t prologue_index = 0;
+    if (!current_function_frame(lines_, i, locals, temp_frame, prologue_index))
+        return false;
+    const size_t fn_end = function_end_after_prologue(lines_, prologue_index);
+    if (!ix_slot_not_read_before_rewrite(lines_, exit_idx, fn_end, tmp_lo) ||
+        !ix_slot_not_read_before_rewrite(lines_, exit_idx, fn_end, tmp_hi)) {
+        return false;
+    }
+
+    lines_[inc_idx] = asm_line::parse("\tinc\thl");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(inc_idx + 1),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(inc_idx + 4));
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 5),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 7));
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+    return true;
+}
+
+bool z80_peep::rule_ix_index14_scaled_base_temp_elide(size_t i) {
+    if (i + 35 >= lines_.size())
+        return false;
+    for (size_t j = i; j <= i + 35; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    auto match_ld = [&](size_t idx, const std::string &want_dst,
+                        const std::string &want_src) {
+        if (lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        return split_ld(lines_[idx].operands, dst, src) &&
+               trim(dst) == want_dst && trim(src) == want_src;
+    };
+    auto match_ix_ld = [&](size_t idx, const std::string &want_dst,
+                           int &off_out) {
+        if (lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        if (!split_ld(lines_[idx].operands, dst, src) ||
+            trim(dst) != want_dst ||
+            !parse_ix_ref(trim(src), off_out)) {
+            return false;
+        }
+        return true;
+    };
+    auto match_ix_store = [&](size_t idx, int want_off,
+                              const std::string &want_src) {
+        if (lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        int off = 0;
+        return split_ld(lines_[idx].operands, dst, src) &&
+               parse_ix_ref(trim(dst), off) &&
+               off == want_off && trim(src) == want_src;
+    };
+    auto match_add = [&](size_t idx, const std::string &rhs) {
+        if (lines_[idx].mnemonic != "add")
+            return false;
+        std::string dst;
+        std::string src;
+        return split_ld(lines_[idx].operands, dst, src) &&
+               trim(dst) == "hl" && trim(src) == rhs;
+    };
+
+    int index_off = 0;
+    if (!match_ix_ld(i, "l", index_off))
+        return false;
+    if (!match_ld(i + 1, "h", "#0") && !match_ld(i + 1, "h", "0"))
+        return false;
+
+    std::string dst;
+    std::string src;
+    int t0 = 0;
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), t0) || trim(src) != "l" ||
+        !match_ix_store(i + 3, t0 + 1, "h") ||
+        !match_add(i + 4, "hl")) {
+        return false;
+    }
+
+    int t2 = 0;
+    if (lines_[i + 5].mnemonic != "ld" ||
+        !split_ld(lines_[i + 5].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), t2) || trim(src) != "l" ||
+        !match_ix_store(i + 6, t2 + 1, "h")) {
+        return false;
+    }
+    int reload = 0;
+    if (!match_ix_ld(i + 7, "l", reload) || reload != t0 ||
+        !match_ix_ld(i + 8, "h", reload) || reload != t0 + 1 ||
+        !match_add(i + 9, "hl") ||
+        !match_add(i + 10, "hl")) {
+        return false;
+    }
+
+    int t4 = 0;
+    if (lines_[i + 11].mnemonic != "ld" ||
+        !split_ld(lines_[i + 11].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), t4) || trim(src) != "l" ||
+        !match_ix_store(i + 12, t4 + 1, "h")) {
+        return false;
+    }
+    if (!match_ix_ld(i + 13, "l", reload) || reload != t0 ||
+        !match_ix_ld(i + 14, "h", reload) || reload != t0 + 1 ||
+        !match_add(i + 15, "hl") ||
+        !match_add(i + 16, "hl") ||
+        !match_add(i + 17, "hl")) {
+        return false;
+    }
+
+    int t8 = 0;
+    if (lines_[i + 18].mnemonic != "ld" ||
+        !split_ld(lines_[i + 18].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), t8) || trim(src) != "l" ||
+        !match_ix_store(i + 19, t8 + 1, "h")) {
+        return false;
+    }
+    if (!match_ix_ld(i + 20, "l", reload) || reload != t2 ||
+        !match_ix_ld(i + 21, "h", reload) || reload != t2 + 1 ||
+        !match_ix_ld(i + 22, "e", reload) || reload != t4 ||
+        !match_ix_ld(i + 23, "d", reload) || reload != t4 + 1 ||
+        !match_add(i + 24, "de") ||
+        !match_ix_ld(i + 25, "e", reload) || reload != t8 ||
+        !match_ix_ld(i + 26, "d", reload) || reload != t8 + 1 ||
+        !match_add(i + 27, "de")) {
+        return false;
+    }
+
+    int tsum = 0;
+    if (lines_[i + 28].mnemonic != "ld" ||
+        !split_ld(lines_[i + 28].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), tsum) || trim(src) != "l" ||
+        !match_ix_store(i + 29, tsum + 1, "h")) {
+        return false;
+    }
+
+    std::string base_imm;
+    if (lines_[i + 30].mnemonic != "ld" ||
+        !split_ld(lines_[i + 30].operands, dst, base_imm) ||
+        trim(dst) != "hl" || !is_immediate_operand(trim(base_imm))) {
+        return false;
+    }
+    base_imm = trim(base_imm);
+    if (!match_ix_ld(i + 31, "e", reload) || reload != tsum ||
+        !match_ix_ld(i + 32, "d", reload) || reload != tsum + 1 ||
+        !match_add(i + 33, "de")) {
+        return false;
+    }
+
+    int out = 0;
+    if (lines_[i + 34].mnemonic != "ld" ||
+        !split_ld(lines_[i + 34].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), out) || trim(src) != "l" ||
+        !match_ix_store(i + 35, out + 1, "h")) {
+        return false;
+    }
+
+    if (!bc_overwritten_or_call_before_read_allowing_unrelated(lines_, i + 36, 32))
+        return false;
+
+    std::vector<asm_line> repl;
+    repl.push_back(asm_line::parse("\tld\tl, " + std::to_string(index_off) + "(ix)"));
+    repl.push_back(asm_line::parse("\tld\th, #0"));
+    repl.push_back(asm_line::parse("\tadd\thl, hl"));
+    repl.push_back(asm_line::parse("\tld\tb, h"));
+    repl.push_back(asm_line::parse("\tld\tc, l"));
+    repl.push_back(asm_line::parse("\tadd\thl, hl"));
+    repl.push_back(asm_line::parse("\tld\td, h"));
+    repl.push_back(asm_line::parse("\tld\te, l"));
+    repl.push_back(asm_line::parse("\tadd\thl, hl"));
+    repl.push_back(asm_line::parse("\tadd\thl, de"));
+    repl.push_back(asm_line::parse("\tadd\thl, bc"));
+    repl.push_back(asm_line::parse("\tld\tde, " + base_imm));
+    repl.push_back(asm_line::parse("\tadd\thl, de"));
+    repl.push_back(asm_line::parse("\tld\t" + std::to_string(out) + "(ix), l"));
+    repl.push_back(asm_line::parse("\tld\t" + std::to_string(out + 1) + "(ix), h"));
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 36));
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                  repl.begin(), repl.end());
     return true;
 }
 
@@ -2939,6 +7883,334 @@ bool z80_peep::rule_hl_nonzero_materialize(size_t i) {
     return false;
 }
 
+static bool hl_reloaded_from_ix_pair_before_read(
+        const std::vector<asm_line> &lines,
+        size_t start,
+        int lo_off,
+        int hi_off,
+        size_t budget = 16) {
+    for (size_t k = start; k < lines.size() && budget > 0; ++k, --budget) {
+        const auto &line = lines[k];
+        if (line.mnemonic.empty())
+            continue;
+        if (is_section_directive(line))
+            return false;
+
+        if (line.mnemonic == "ld") {
+            std::string dst;
+            std::string src;
+            int off = 0;
+            if (split_ld(line.operands, dst, src) &&
+                trim(dst) == "l" &&
+                parse_ix_ref(trim(src), off) &&
+                off == lo_off) {
+                for (size_t h = k + 1; h < lines.size() && budget > 0; ++h, --budget) {
+                    const auto &hi_line = lines[h];
+                    if (hi_line.mnemonic.empty())
+                        continue;
+                    if (hi_line.mnemonic != "ld" ||
+                        !split_ld(hi_line.operands, dst, src) ||
+                        trim(dst) != "h" ||
+                        !parse_ix_ref(trim(src), off) ||
+                        off != hi_off) {
+                        return false;
+                    }
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        if (!line_preserves_pair_and_sp(line, "hl", 'l', 'h'))
+            return false;
+    }
+
+    return false;
+}
+
+bool z80_peep::rule_ix_word_zero_test_direct(size_t i) {
+    if (i + 4 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 4; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    std::string dst;
+    std::string src;
+    int lo_off = 0;
+    int hi_off = 0;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "l" ||
+        !parse_ix_ref(trim(src), lo_off)) {
+        return false;
+    }
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "h" ||
+        !parse_ix_ref(trim(src), hi_off) ||
+        hi_off != lo_off + 1) {
+        return false;
+    }
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "a" || trim(src) != "h") {
+        return false;
+    }
+
+    bool or_l = false;
+    if (lines_[i + 3].mnemonic == "or") {
+        const std::string ops = trim(lines_[i + 3].operands);
+        if (ops == "l") {
+            or_l = true;
+        } else if (split_ld(ops, dst, src) &&
+                   trim(dst) == "a" && trim(src) == "l") {
+            or_l = true;
+        }
+    }
+    if (!or_l)
+        return false;
+
+    std::string cc;
+    std::string target;
+    if (!split_conditional_branch_target(lines_[i + 4], cc, target) ||
+        (cc != "z" && cc != "nz")) {
+        return false;
+    }
+
+    const size_t target_idx = find_label_index(lines_, target);
+    if (target_idx == lines_.size())
+        return false;
+
+    const bool taken_hl_dead =
+        hl_dead_before_read_or_modern_return(lines_, target_idx) ||
+        hl_reloaded_from_ix_pair_before_read(lines_, target_idx, lo_off, hi_off);
+    const bool fallthrough_hl_dead =
+        hl_dead_before_read_or_modern_return(lines_, i + 5) ||
+        hl_reloaded_from_ix_pair_before_read(lines_, i + 5, lo_off, hi_off);
+    if (!taken_hl_dead || !fallthrough_hl_dead)
+        return false;
+
+    const std::string lo_ref = std::to_string(lo_off) + "(ix)";
+    const std::string hi_ref = std::to_string(hi_off) + "(ix)";
+    lines_[i].operands = "a, " + hi_ref;
+    lines_[i + 1].mnemonic = "or";
+    lines_[i + 1].operands = "a, " + lo_ref;
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+    return true;
+}
+
+bool z80_peep::rule_ix_word_store_zero_test_from_pair(size_t i) {
+    if (i + 4 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 4; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    std::string dst;
+    std::string src;
+    int lo_off = 0;
+    int hi_off = 0;
+    std::string lo_reg;
+    std::string hi_reg;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), lo_off)) {
+        return false;
+    }
+    lo_reg = trim(src);
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), hi_off) ||
+        hi_off != lo_off + 1) {
+        return false;
+    }
+    hi_reg = trim(src);
+
+    const bool known_pair =
+        (lo_reg == "c" && hi_reg == "b") ||
+        (lo_reg == "e" && hi_reg == "d") ||
+        (lo_reg == "l" && hi_reg == "h");
+    if (!known_pair)
+        return false;
+
+    int test_hi = 0;
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "a" ||
+        !parse_ix_ref(trim(src), test_hi) ||
+        test_hi != hi_off) {
+        return false;
+    }
+
+    bool tests_lo = false;
+    if (lines_[i + 3].mnemonic == "or") {
+        const std::string ops = trim(lines_[i + 3].operands);
+        int test_lo = 0;
+        if (parse_ix_ref(ops, test_lo)) {
+            tests_lo = test_lo == lo_off;
+        } else if (split_ld(ops, dst, src) &&
+                   trim(dst) == "a" &&
+                   parse_ix_ref(trim(src), test_lo)) {
+            tests_lo = test_lo == lo_off;
+        }
+    }
+    if (!tests_lo)
+        return false;
+
+    std::string cc;
+    std::string target;
+    if (!split_conditional_branch_target(lines_[i + 4], cc, target) ||
+        (cc != "z" && cc != "nz")) {
+        return false;
+    }
+
+    lines_[i + 2].operands = "a, " + hi_reg;
+    lines_[i + 3].operands = "a, " + lo_reg;
+    return true;
+}
+
+bool z80_peep::rule_ix_hl_store_zero_test_reload_elide(size_t i) {
+    if (i + 4 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 4; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    std::string dst;
+    std::string src;
+    int lo_off = 0;
+    int hi_off = 0;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "l" ||
+        !parse_ix_ref(trim(src), lo_off)) {
+        return false;
+    }
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "h" ||
+        !parse_ix_ref(trim(src), hi_off) ||
+        hi_off != lo_off + 1) {
+        return false;
+    }
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "a" || trim(src) != "h") {
+        return false;
+    }
+
+    bool or_l = false;
+    if (lines_[i + 3].mnemonic == "or") {
+        const std::string ops = trim(lines_[i + 3].operands);
+        if (ops == "l") {
+            or_l = true;
+        } else if (split_ld(ops, dst, src) &&
+                   trim(dst) == "a" && trim(src) == "l") {
+            or_l = true;
+        }
+    }
+    if (!or_l)
+        return false;
+
+    std::string cc;
+    std::string target;
+    if (!split_conditional_branch_target(lines_[i + 4], cc, target) ||
+        (cc != "z" && cc != "nz")) {
+        return false;
+    }
+
+    auto preserves_hl_value = [](const asm_line &line) {
+        if (!line.label.empty() || is_section_directive(line))
+            return false;
+        if (line.mnemonic.empty())
+            return true;
+
+        const std::string &m = line.mnemonic;
+        if (m == "push" || m == "pop" || m == "call" || m == "ret" ||
+            m == "reti" || m == "retn" || m == "rst" || m == "jp" ||
+            m == "jr" || m == "djnz" || m == "ex" || m == "exx" ||
+            m == "ldi" || m == "ldir" || m == "ldd" || m == "lddr" ||
+            m == "cpi" || m == "cpir" || m == "cpd" || m == "cpdr") {
+            return false;
+        }
+
+        std::string d;
+        std::string s;
+        if (m == "ld") {
+            if (!split_ld(line.operands, d, s))
+                return false;
+            d = trim(d);
+            // A write through HL/BC/DE/absolute memory could alias the IX temp
+            // whose reload we are trying to remove. IX/IY-local writes are
+            // checked separately against the exact temp offsets.
+            if (operand_uses_memory(d) && !uses_ixiy_disp(d))
+                return false;
+            return d != "h" && d != "l" && d != "hl";
+        }
+        if ((m == "inc" || m == "dec") &&
+            operand_mentions_pair_or_bytes(line.operands, "hl", 'l', 'h')) {
+            return false;
+        }
+        if ((m == "add" || m == "adc" || m == "sbc") &&
+            split_ld(line.operands, d, s) &&
+            trim(d) == "hl") {
+            return false;
+        }
+
+        return !operand_mentions_pair_or_bytes(line.operands, "hl", 'l', 'h');
+    };
+
+    const std::string lo_ref = std::to_string(lo_off) + "(ix)";
+    const std::string hi_ref = std::to_string(hi_off) + "(ix)";
+    const size_t lower = i > 10 ? i - 10 : 0;
+    for (size_t j = lower; j + 1 < i; ++j) {
+        if (!lines_[j].label.empty() || !lines_[j + 1].label.empty())
+            continue;
+        int store_lo = 0;
+        int store_hi = 0;
+        if (lines_[j].mnemonic != "ld" ||
+            !split_ld(lines_[j].operands, dst, src) ||
+            !parse_ix_ref(trim(dst), store_lo) ||
+            store_lo != lo_off ||
+            trim(src) != "l") {
+            continue;
+        }
+        if (lines_[j + 1].mnemonic != "ld" ||
+            !split_ld(lines_[j + 1].operands, dst, src) ||
+            !parse_ix_ref(trim(dst), store_hi) ||
+            store_hi != hi_off ||
+            trim(src) != "h") {
+            continue;
+        }
+
+        bool safe_span = true;
+        for (size_t k = j + 2; k < i; ++k) {
+            if (!preserves_hl_value(lines_[k]) ||
+                lines_[k].operands.find(lo_ref) != std::string::npos ||
+                lines_[k].operands.find(hi_ref) != std::string::npos) {
+                safe_span = false;
+                break;
+            }
+        }
+        if (!safe_span)
+            continue;
+
+        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                     lines_.begin() + static_cast<std::ptrdiff_t>(i + 2));
+        return true;
+    }
+
+    return false;
+}
+
 // jp [cc,] L  →  jr [cc,] L
 //
 // This pass computes a conservative section-local code layout from the final
@@ -2981,9 +8253,9 @@ bool z80_peep::rule_jp_to_jr(size_t i) {
     else
         disp = dst.offset - (src.offset + 2);
 
-    // Keep a little headroom because this pass still relies on an internal
+    // Keep generous headroom because this pass still relies on an internal
     // size estimator rather than the assembler's final encoded addresses.
-    if (disp < -120 || disp > 120)
+    if (disp < -118 || disp > 118)
         return false;
 
     line.mnemonic = "jr";
@@ -3001,6 +8273,711 @@ bool z80_peep::rule_push_hl_pop_bc(size_t i) {
     if (!b.label.empty()) return false;
     a.mnemonic = "ld";  a.operands = "b, h";
     b.mnemonic = "ld";  b.operands = "c, l";
+    return true;
+}
+
+bool z80_peep::rule_push_de_pop_hl_to_ex(size_t i) {
+    if (i + 1 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty())
+        return false;
+    if (lines_[i].mnemonic != "push" || trim(lines_[i].operands) != "de")
+        return false;
+    if (lines_[i + 1].mnemonic != "pop" ||
+        trim(lines_[i + 1].operands) != "hl") {
+        return false;
+    }
+    if (!path_overwrites_pair_before_read(lines_, i + 2, "de", 'e', 'd'))
+        return false;
+
+    lines_[i] = asm_line::parse("\tex\tde, hl");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1));
+    return true;
+}
+
+bool z80_peep::rule_pop_bc_run_sp_adjust(size_t i) {
+    if (i >= lines_.size())
+        return false;
+    size_t n = 0;
+    while (i + n < lines_.size()) {
+        const asm_line &line = lines_[i + n];
+        if (!line.label.empty() ||
+            line.mnemonic != "pop" ||
+            trim(line.operands) != "bc") {
+            break;
+        }
+        ++n;
+    }
+    if (n < 6)
+        return false;
+
+    const size_t after = i + n;
+    if (!overwrites_hl_without_reading_it(lines_, after))
+        return false;
+    if (!flags_overwritten_before_read_or_escape(lines_, after))
+        return false;
+
+    const int bytes = static_cast<int>(n * 2);
+    lines_[i] = asm_line::parse("\tld\thl, #" + std::to_string(bytes));
+    lines_[i + 1] = asm_line::parse("\tadd\thl, sp");
+    lines_[i + 2] = asm_line::parse("\tld\tsp, hl");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 3),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(after));
+    return true;
+}
+
+bool z80_peep::rule_dead_hl_de_stack_copy_to_bc(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 3; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    if (lines_[i].mnemonic != "push" || trim(lines_[i].operands) != "de")
+        return false;
+    if (lines_[i + 1].mnemonic != "pop" ||
+        trim(lines_[i + 1].operands) != "hl") {
+        return false;
+    }
+
+    std::string dst, src;
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "b" || trim(src) != "h") {
+        return false;
+    }
+    if (lines_[i + 3].mnemonic != "ld" ||
+        !split_ld(lines_[i + 3].operands, dst, src) ||
+        trim(dst) != "c" || trim(src) != "l") {
+        return false;
+    }
+
+    const bool copies_low_to_a =
+        i + 4 < lines_.size() &&
+        lines_[i + 4].label.empty() &&
+        lines_[i + 4].mnemonic == "ld" &&
+        split_ld(lines_[i + 4].operands, dst, src) &&
+        trim(dst) == "a" && trim(src) == "l";
+
+    const size_t next = i + (copies_low_to_a ? 5 : 4);
+    if (!hl_dead_before_read_or_modern_return(lines_, next))
+        return false;
+
+    lines_[i].mnemonic = "ld";
+    lines_[i].operands = "b, d";
+    lines_[i + 1].mnemonic = "ld";
+    lines_[i + 1].operands = "c, e";
+    if (copies_low_to_a) {
+        lines_[i + 2].mnemonic = "ld";
+        lines_[i + 2].operands = "a, e";
+        lines_.erase(lines_.begin() + i + 3, lines_.begin() + i + 5);
+    } else {
+        lines_.erase(lines_.begin() + i + 2, lines_.begin() + i + 4);
+    }
+    return true;
+}
+
+bool z80_peep::rule_de_result_hl_forward(size_t i) {
+    if (i + 2 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty())
+        return false;
+    if (lines_[i].mnemonic != "push" || trim(lines_[i].operands) != "de")
+        return false;
+    if (lines_[i + 1].mnemonic != "pop" ||
+        trim(lines_[i + 1].operands) != "hl") {
+        return false;
+    }
+
+    struct rewrite {
+        size_t index;
+        std::string operands;
+    };
+    std::vector<rewrite> rewrites;
+    size_t k = i + 2;
+    const size_t limit = std::min(lines_.size(), i + 14);
+    for (; k < limit; ++k) {
+        asm_line &line = lines_[k];
+        if (!line.label.empty())
+            break;
+
+        if (line.mnemonic == "ld") {
+            std::string dst, src;
+            if (!split_ld(line.operands, dst, src))
+                break;
+            dst = trim(dst);
+            src = trim(src);
+
+            if (src == "h") {
+                rewrites.push_back({k, dst + ", d"});
+                continue;
+            }
+            if (src == "l") {
+                rewrites.push_back({k, dst + ", e"});
+                continue;
+            }
+
+            if (operand_mentions_pair_or_bytes(line.operands, "hl", 'l', 'h'))
+                break;
+            continue;
+        }
+
+        if (line.mnemonic == "or") {
+            std::string dst, src;
+            if (!split_ld(line.operands, dst, src))
+                break;
+            dst = trim(dst);
+            src = trim(src);
+            if (src == "h") {
+                rewrites.push_back({k, dst + ", d"});
+                continue;
+            }
+            if (src == "l") {
+                rewrites.push_back({k, dst + ", e"});
+                continue;
+            }
+            if (operand_mentions_pair_or_bytes(line.operands, "hl", 'l', 'h'))
+                break;
+            continue;
+        }
+
+        if (!line_preserves_pair_value(line, "hl", 'l', 'h'))
+            break;
+    }
+
+    if (rewrites.empty())
+        return false;
+    if (!hl_dead_before_read_or_modern_return(lines_, k)) {
+        return false;
+    }
+
+    for (const auto &rw : rewrites)
+        lines_[rw.index].operands = rw.operands;
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 2));
+    return true;
+}
+
+bool z80_peep::rule_adjacent_indexed_byte_stores_postinc(size_t i) {
+    if (i + 20 >= lines_.size())
+        return false;
+    for (size_t j = i; j <= i + 20; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    auto parse_ld_at = [&](size_t pos, std::string &dst, std::string &src) {
+        if (lines_[pos].mnemonic != "ld")
+            return false;
+        if (!split_ld(lines_[pos].operands, dst, src))
+            return false;
+        dst = trim(dst);
+        src = trim(src);
+        return true;
+    };
+
+    auto match_ld = [&](size_t pos, const std::string &want_dst,
+                        std::string &src) {
+        std::string dst;
+        if (!parse_ld_at(pos, dst, src))
+            return false;
+        return dst == want_dst;
+    };
+
+    std::string idx_lo;
+    std::string idx_hi;
+    std::string tmp_lo;
+    std::string tmp_hi;
+    std::string base0;
+    std::string base1;
+    std::string src;
+    std::string first_value;
+    std::string second_value;
+    const std::string add0 = lower_copy(trim(lines_[i + 8].operands));
+    const std::string add1 = lower_copy(trim(lines_[i + 18].operands));
+
+    if (!match_ld(i, "l", idx_lo) ||
+        !match_ld(i + 1, "h", idx_hi) ||
+        lines_[i + 2].mnemonic != "inc" ||
+        trim(lines_[i + 2].operands) != "hl" ||
+        !parse_ld_at(i + 3, tmp_lo, src) ||
+        src != "l" ||
+        !parse_ld_at(i + 4, tmp_hi, src) ||
+        src != "h" ||
+        !match_ld(i + 5, "hl", base0) ||
+        !match_ld(i + 6, "e", src) ||
+        src != idx_lo ||
+        !match_ld(i + 7, "d", src) ||
+        src != idx_hi ||
+        lines_[i + 8].mnemonic != "add" ||
+        (add0 != "hl, de" && add0 != "hl,de") ||
+        !match_ld(i + 9, "(hl)", first_value) ||
+        !match_ld(i + 10, "l", src) ||
+        src != tmp_lo ||
+        !match_ld(i + 11, "h", src) ||
+        src != tmp_hi ||
+        lines_[i + 12].mnemonic != "inc" ||
+        trim(lines_[i + 12].operands) != "hl" ||
+        !match_ld(i + 13, idx_lo, src) ||
+        src != "l" ||
+        !match_ld(i + 14, idx_hi, src) ||
+        src != "h" ||
+        !match_ld(i + 15, "hl", base1) ||
+        base1 != base0 ||
+        !match_ld(i + 16, "e", src) ||
+        src != tmp_lo ||
+        !match_ld(i + 17, "d", src) ||
+        src != tmp_hi ||
+        lines_[i + 18].mnemonic != "add" ||
+        (add1 != "hl, de" && add1 != "hl,de") ||
+        !match_ld(i + 19, "a", second_value) ||
+        !match_ld(i + 20, "(hl)", src) ||
+        src != "a") {
+        return false;
+    }
+
+    int tmp_lo_off = 0;
+    int tmp_hi_off = 0;
+    if (!parse_ix_ref(tmp_lo, tmp_lo_off) ||
+        !parse_ix_ref(tmp_hi, tmp_hi_off)) {
+        return false;
+    }
+    if (ix_slot_referenced_after(lines_, i + 21, tmp_lo_off) ||
+        ix_slot_referenced_after(lines_, i + 21, tmp_hi_off)) {
+        return false;
+    }
+
+    if (operand_mentions_pair_or_bytes(second_value, "hl", 'l', 'h') ||
+        operand_mentions_pair_or_bytes(second_value, "de", 'e', 'd')) {
+        return false;
+    }
+
+    const size_t after = i + 21;
+    if (!pair_value_dead_or_call_or_modern_return_before_read(
+            lines_, after, "hl", 'l', 'h') ||
+        !pair_value_dead_or_call_or_modern_return_before_read(
+            lines_, after, "de", 'e', 'd') ||
+        !flags_overwritten_before_read_or_escape(lines_, after)) {
+        return false;
+    }
+
+    std::vector<asm_line> repl;
+    repl.push_back(asm_line::parse("\tld\thl, " + base0));
+    repl.push_back(asm_line::parse("\tld\te, " + idx_lo));
+    repl.push_back(asm_line::parse("\tld\td, " + idx_hi));
+    repl.push_back(asm_line::parse("\tadd\thl, de"));
+    repl.push_back(asm_line::parse("\tld\t(hl), " + first_value));
+    repl.push_back(asm_line::parse("\tinc\thl"));
+    repl.push_back(asm_line::parse("\tld\ta, " + second_value));
+    repl.push_back(asm_line::parse("\tld\t(hl), a"));
+    repl.push_back(asm_line::parse("\tld\tl, " + idx_lo));
+    repl.push_back(asm_line::parse("\tld\th, " + idx_hi));
+    repl.push_back(asm_line::parse("\tinc\thl"));
+    repl.push_back(asm_line::parse("\tinc\thl"));
+    repl.push_back(asm_line::parse("\tld\t" + idx_lo + ", l"));
+    repl.push_back(asm_line::parse("\tld\t" + idx_hi + ", h"));
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 21));
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                  repl.begin(), repl.end());
+    return true;
+}
+
+bool z80_peep::rule_dead_bc_zero_extend_from_a(size_t i) {
+    if (i + 1 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty())
+        return false;
+    if (lines_[i].mnemonic != "ld" || lines_[i + 1].mnemonic != "ld")
+        return false;
+
+    std::string dst;
+    std::string src;
+    if (!split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "c" || trim(src) != "a") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "b" || !immediate_is(src, 0)) {
+        return false;
+    }
+    if (!bc_overwritten_or_call_before_read_allowing_unrelated(lines_, i + 2))
+        return false;
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 2));
+    return true;
+}
+
+bool z80_peep::rule_dead_bc_hl_roundtrip(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 3; ++j) {
+        if (!lines_[j].label.empty() || lines_[j].mnemonic != "ld")
+            return false;
+    }
+
+    std::string dst, src;
+    if (!split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "b" || trim(src) != "h") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "c" || trim(src) != "l") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "h" || trim(src) != "b") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 3].operands, dst, src) ||
+        trim(dst) != "l" || trim(src) != "c") {
+        return false;
+    }
+
+    if (!bc_dead_before_read_or_ret(lines_, i + 4))
+        return false;
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+    return true;
+}
+
+bool z80_peep::rule_bc_base_add_direct(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 3; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+    if (lines_[i].mnemonic != "ld" || lines_[i + 1].mnemonic != "ld" ||
+        lines_[i + 2].mnemonic != "ld" || lines_[i + 3].mnemonic != "add") {
+        return false;
+    }
+
+    std::string dst, src;
+    if (!split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "b" || trim(src) != "h") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "c" || trim(src) != "l") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "hl") {
+        return false;
+    }
+    src = trim(src);
+    if (!is_immediate_operand(src) && !is_numeric_literal(src))
+        return false;
+    if (trim(lines_[i + 3].operands) != "hl,bc" &&
+        trim(lines_[i + 3].operands) != "hl, bc") {
+        return false;
+    }
+
+    if (!path_overwrites_bc_before_read_or_call(lines_, i + 4))
+        return false;
+
+    lines_[i].operands = "bc, " + src;
+    lines_[i + 1].mnemonic = "add";
+    lines_[i + 1].operands = "hl, bc";
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+    return true;
+}
+
+bool z80_peep::rule_bc_index_add_reloaded_hl_to_de(size_t i) {
+    if (i + 4 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 4; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+    if (lines_[i].mnemonic != "ld" || lines_[i + 1].mnemonic != "ld" ||
+        lines_[i + 2].mnemonic != "ld" || lines_[i + 3].mnemonic != "ld" ||
+        lines_[i + 4].mnemonic != "add") {
+        return false;
+    }
+
+    std::string dst, src;
+    if (!split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "b" || trim(src) != "h") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "c" || trim(src) != "l") {
+        return false;
+    }
+
+    std::string lo_src;
+    if (!split_ld(lines_[i + 2].operands, dst, lo_src) || trim(dst) != "l")
+        return false;
+    std::string hi_src;
+    if (!split_ld(lines_[i + 3].operands, dst, hi_src) || trim(dst) != "h")
+        return false;
+    lo_src = trim(lo_src);
+    hi_src = trim(hi_src);
+    if (operand_has_token(lo_src, "d") || operand_has_token(lo_src, "e") ||
+        operand_has_token(lo_src, "de") || operand_has_token(hi_src, "d") ||
+        operand_has_token(hi_src, "e") || operand_has_token(hi_src, "de")) {
+        return false;
+    }
+    if (trim(lines_[i + 4].operands) != "hl,bc" &&
+        trim(lines_[i + 4].operands) != "hl, bc") {
+        return false;
+    }
+
+    if (!path_overwrites_bc_before_read_or_call(lines_, i + 5))
+        return false;
+    if (!path_overwrites_pair_before_read(lines_, i + 5, "de", 'e', 'd'))
+        return false;
+
+    lines_[i].mnemonic = "ex";
+    lines_[i].operands = "de, hl";
+    lines_[i + 1].operands = "l, " + lo_src;
+    lines_[i + 2].operands = "h, " + hi_src;
+    lines_[i + 3].mnemonic = "add";
+    lines_[i + 3].operands = "hl, de";
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+    return true;
+}
+
+bool z80_peep::rule_bc_saved_hl_push_word_to_de_direct(size_t i) {
+    if (i + 7 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 7; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+    if (lines_[i].mnemonic != "ld" || lines_[i + 1].mnemonic != "ld" ||
+        lines_[i + 2].mnemonic != "ld" || lines_[i + 3].mnemonic != "ld" ||
+        lines_[i + 4].mnemonic != "push" ||
+        lines_[i + 5].mnemonic != "ld" || lines_[i + 6].mnemonic != "ld" ||
+        lines_[i + 7].mnemonic != "pop") {
+        return false;
+    }
+
+    std::string dst;
+    std::string src;
+    if (!split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "b" || trim(src) != "h") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "c" || trim(src) != "l") {
+        return false;
+    }
+
+    std::string lo_src;
+    std::string hi_src;
+    if (!split_ld(lines_[i + 2].operands, dst, lo_src) || trim(dst) != "l")
+        return false;
+    if (!split_ld(lines_[i + 3].operands, dst, hi_src) || trim(dst) != "h")
+        return false;
+    lo_src = trim(lo_src);
+    hi_src = trim(hi_src);
+
+    if (trim(lines_[i + 4].operands) != "hl")
+        return false;
+    if (!split_ld(lines_[i + 5].operands, dst, src) ||
+        trim(dst) != "h" || trim(src) != "b") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 6].operands, dst, src) ||
+        trim(dst) != "l" || trim(src) != "c") {
+        return false;
+    }
+    if (trim(lines_[i + 7].operands) != "de")
+        return false;
+
+    // The original sequence loads the pushed word through HL before restoring
+    // HL from BC. Keep this narrow: only rewrite memory/immediate sources that
+    // do not depend on the pair registers being shuffled here.
+    for (const std::string &operand : {lo_src, hi_src}) {
+        if (operand_has_token(operand, "bc") ||
+            operand_has_token(operand, "de") ||
+            operand_has_token(operand, "hl") ||
+            operand_has_token(operand, "b") ||
+            operand_has_token(operand, "c") ||
+            operand_has_token(operand, "d") ||
+            operand_has_token(operand, "e") ||
+            operand_has_token(operand, "h") ||
+            operand_has_token(operand, "l")) {
+            return false;
+        }
+    }
+
+    lines_[i + 2].operands = "e, " + lo_src;
+    lines_[i + 3].operands = "d, " + hi_src;
+    lines_[i + 4] = lines_[i + 5];
+    lines_[i + 5] = lines_[i + 6];
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 6),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 8));
+    return true;
+}
+
+bool z80_peep::rule_dead_bc_hl_to_de_copy(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 3; ++j) {
+        if (!lines_[j].label.empty() || lines_[j].mnemonic != "ld")
+            return false;
+    }
+
+    std::string dst, src;
+    if (!split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "b" || trim(src) != "h") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "c" || trim(src) != "l") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "d" || trim(src) != "b") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 3].operands, dst, src) ||
+        trim(dst) != "e" || trim(src) != "c") {
+        return false;
+    }
+    if (!path_overwrites_bc_before_read_or_call(lines_, i + 4))
+        return false;
+
+    lines_[i] = asm_line::parse("\tld\td, h");
+    lines_[i + 1] = asm_line::parse("\tld\te, l");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+    return true;
+}
+
+bool z80_peep::rule_de_hl_equal_load_exchange(size_t i) {
+    if (i + 4 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty())
+        return false;
+    if (lines_[i].mnemonic != "push" || trim(lines_[i].operands) != "de" ||
+        lines_[i + 1].mnemonic != "pop" || trim(lines_[i + 1].operands) != "hl") {
+        return false;
+    }
+
+    auto preserves_hl_de_copy = [](const asm_line &line) {
+        if (!line.label.empty() || is_section_directive(line))
+            return false;
+        if (line.mnemonic.empty())
+            return true;
+        if (line.mnemonic != "ld")
+            return false;
+
+        std::string dst;
+        std::string src;
+        if (!split_ld(line.operands, dst, src))
+            return false;
+        dst = trim(dst);
+        return !operand_mentions_pair_or_bytes(dst, "hl", 'l', 'h') &&
+               !operand_mentions_pair_or_bytes(dst, "de", 'e', 'd') &&
+               dst != "sp";
+    };
+
+    size_t ex_idx = lines_.size();
+    const size_t end = std::min(lines_.size(), i + 8);
+    auto is_ex_de_hl_text = [](const asm_line &line) {
+        const std::string ops = trim(line.operands);
+        return line.mnemonic == "ex" && (ops == "de, hl" || ops == "de,hl");
+    };
+
+    for (size_t j = i + 2; j + 2 < end; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+        if (is_ex_de_hl_text(lines_[j])) {
+            ex_idx = j;
+            break;
+        }
+        if (!preserves_hl_de_copy(lines_[j]))
+            return false;
+    }
+    if (ex_idx == lines_.size())
+        return false;
+
+    for (size_t j = i + 2; j < ex_idx; ++j) {
+        if (!preserves_hl_de_copy(lines_[j]))
+            return false;
+    }
+
+    std::string dst;
+    std::string src;
+    if (lines_[ex_idx + 1].mnemonic != "ld" ||
+        !split_ld(lines_[ex_idx + 1].operands, dst, src) ||
+        trim(dst) != "hl" ||
+        trim(src).empty() || trim(src)[0] != '#') {
+        return false;
+    }
+    const std::string imm = trim(src);
+    if (!is_ex_de_hl_text(lines_[ex_idx + 2]) ||
+        !lines_[ex_idx + 1].label.empty() ||
+        !lines_[ex_idx + 2].label.empty()) {
+        return false;
+    }
+
+    lines_[ex_idx] = asm_line::parse("\tld\tde, " + imm);
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(ex_idx + 1),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(ex_idx + 3));
+    return true;
+}
+
+bool z80_peep::rule_ix_pair_compare_load_de_direct(size_t i) {
+    if (i + 6 >= lines_.size())
+        return false;
+    for (size_t k = i; k <= i + 6; ++k) {
+        if (!lines_[k].label.empty())
+            return false;
+    }
+
+    auto load_ix_byte = [&](size_t idx, const char *dst_want,
+                            int &offset_out) {
+        if (lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        return split_ld(lines_[idx].operands, dst, src) &&
+               trim(dst) == dst_want &&
+               parse_ix_ref(trim(src), offset_out);
+    };
+
+    int left_lo = 0;
+    int left_hi = 0;
+    int right_lo = 0;
+    int right_hi = 0;
+    if (!load_ix_byte(i, "l", left_lo) ||
+        !load_ix_byte(i + 1, "h", left_hi) ||
+        left_hi != left_lo + 1) {
+        return false;
+    }
+    if (!is_ex_de_hl(lines_[i + 2]))
+        return false;
+    if (!load_ix_byte(i + 3, "l", right_lo) ||
+        !load_ix_byte(i + 4, "h", right_hi) ||
+        right_hi != right_lo + 1) {
+        return false;
+    }
+    if (!is_or_a_self(lines_[i + 5]) ||
+        lines_[i + 6].mnemonic != "sbc" ||
+        trim(lines_[i + 6].operands) != "hl, de") {
+        return false;
+    }
+
+    lines_[i].operands = "e, " + std::to_string(left_lo) + "(ix)";
+    lines_[i + 1].operands = "d, " + std::to_string(left_hi) + "(ix)";
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2));
     return true;
 }
 
@@ -3724,14 +9701,277 @@ bool z80_peep::rule_superopt_separated_pair_immediate_load(size_t i) {
     return false;
 }
 
-bool z80_peep::rule_superopt_ix_word_inc_direct(size_t i) {
-    // Disabled for now. The direct-memory rewrite can drop the live HL value
-    // produced by `inc hl`, which breaks later compares in O3 loops such as
-    // `for (;;){ counter++; if (counter > 3) break; }`. Re-enable only with a
-    // stronger pair-liveness proof for HL.
-    (void)i;
-    return false;
+bool z80_peep::rule_superopt_temp_const_word_load_direct(size_t i) {
+    if (i + 1 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty())
+        return false;
+    if (lines_[i].mnemonic != "ld" || lines_[i + 1].mnemonic != "ld")
+        return false;
 
+    struct pair_desc {
+        const char *pair;
+        const char *lo;
+        const char *hi;
+    };
+    static const pair_desc pairs[] = {
+        {"hl", "l", "h"},
+        {"de", "e", "d"},
+        {"bc", "c", "b"},
+    };
+
+    std::string lo_dst;
+    std::string lo_src;
+    std::string hi_dst;
+    std::string hi_src;
+    if (!split_ld(lines_[i].operands, lo_dst, lo_src) ||
+        !split_ld(lines_[i + 1].operands, hi_dst, hi_src)) {
+        return false;
+    }
+    lo_dst = trim(lo_dst);
+    hi_dst = trim(hi_dst);
+
+    int lo_offset = 0;
+    int hi_offset = 0;
+    if (!parse_ix_ref(trim(lo_src), lo_offset) ||
+        !parse_ix_ref(trim(hi_src), hi_offset) ||
+        hi_offset != lo_offset + 1) {
+        return false;
+    }
+
+    const pair_desc *matched_pair = nullptr;
+    for (const auto &pair : pairs) {
+        if (lo_dst == pair.lo && hi_dst == pair.hi) {
+            matched_pair = &pair;
+            break;
+        }
+    }
+    if (!matched_pair)
+        return false;
+
+    int locals = 0;
+    int temp_frame = 0;
+    size_t prologue_index = 0;
+    if (!current_function_frame(lines_, i, locals, temp_frame, prologue_index))
+        return false;
+    if (!ix_offset_in_temp_frame(lo_offset, locals, temp_frame) ||
+        !ix_offset_in_temp_frame(hi_offset, locals, temp_frame)) {
+        return false;
+    }
+
+    std::string immediate;
+    if (!find_const_temp_word_before_use(lines_, prologue_index, i,
+                                         lo_offset, immediate)) {
+        return false;
+    }
+
+    lines_[i] = asm_line::parse(
+        "\tld\t" + std::string(matched_pair->pair) + ", " + immediate);
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1));
+    return true;
+}
+
+bool z80_peep::rule_superopt_call_result_store_de_direct(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || lines_[i].mnemonic != "call")
+        return false;
+
+    size_t store_index = i + 2;
+    const bool has_bc_copy =
+        i + 5 < lines_.size() &&
+        lines_[i + 1].label.empty() &&
+        is_ex_de_hl(lines_[i + 1]) &&
+        lines_[i + 2].label.empty() &&
+        lines_[i + 3].label.empty() &&
+        lines_[i + 2].mnemonic == "ld" &&
+        lines_[i + 3].mnemonic == "ld";
+
+    if (has_bc_copy) {
+        std::string dst;
+        std::string src;
+        if (!split_ld(lines_[i + 2].operands, dst, src) ||
+            trim(dst) != "b" || trim(src) != "h") {
+            return false;
+        }
+        if (!split_ld(lines_[i + 3].operands, dst, src) ||
+            trim(dst) != "c" || trim(src) != "l") {
+            return false;
+        }
+        store_index = i + 4;
+    } else {
+        if (lines_[i + 1].label.empty() && is_ex_de_hl(lines_[i + 1])) {
+            store_index = i + 2;
+        } else {
+            return false;
+        }
+    }
+
+    if (store_index + 1 >= lines_.size())
+        return false;
+    if (!lines_[store_index].label.empty() ||
+        !lines_[store_index + 1].label.empty()) {
+        return false;
+    }
+
+    std::string lo_dst;
+    std::string lo_src;
+    std::string hi_dst;
+    std::string hi_src;
+    if (lines_[store_index].mnemonic != "ld" ||
+        !split_ld(lines_[store_index].operands, lo_dst, lo_src) ||
+        trim(lo_src) != "l") {
+        return false;
+    }
+    if (lines_[store_index + 1].mnemonic != "ld" ||
+        !split_ld(lines_[store_index + 1].operands, hi_dst, hi_src) ||
+        trim(hi_src) != "h") {
+        return false;
+    }
+
+    lo_dst = trim(lo_dst);
+    hi_dst = trim(hi_dst);
+    if (is_plain_8bit_reg(lo_dst) || is_plain_8bit_reg(hi_dst))
+        return false;
+    if (operand_mentions_pair_or_bytes(lo_dst, "de", 'e', 'd') ||
+        operand_mentions_pair_or_bytes(hi_dst, "de", 'e', 'd') ||
+        operand_mentions_pair_or_bytes(lo_dst, "hl", 'l', 'h') ||
+        operand_mentions_pair_or_bytes(hi_dst, "hl", 'l', 'h')) {
+        return false;
+    }
+
+    const size_t after = store_index + 2;
+    if (!path_overwrites_hl_before_read(lines_, after))
+        return false;
+    if (!path_overwrites_pair_before_read(lines_, after, "de", 'e', 'd'))
+        return false;
+
+    if (has_bc_copy) {
+        if (path_overwrites_pair_before_read(lines_, after, "bc", 'c', 'b')) {
+            lines_[i + 1] = asm_line::parse("\tld\t" + lo_dst + ", e");
+            lines_[i + 2] = asm_line::parse("\tld\t" + hi_dst + ", d");
+            lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 3),
+                         lines_.begin() + static_cast<std::ptrdiff_t>(after));
+            return true;
+        }
+
+        lines_[i + 1] = asm_line::parse("\tld\tb, d");
+        lines_[i + 2] = asm_line::parse("\tld\tc, e");
+        lines_[i + 3] = asm_line::parse("\tld\t" + lo_dst + ", e");
+        lines_[i + 4] = asm_line::parse("\tld\t" + hi_dst + ", d");
+        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 5),
+                     lines_.begin() + static_cast<std::ptrdiff_t>(after));
+        return true;
+    }
+
+    lines_[i + 1] = asm_line::parse("\tld\t" + lo_dst + ", e");
+    lines_[i + 2] = asm_line::parse("\tld\t" + hi_dst + ", d");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 3),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(after));
+    return true;
+}
+
+bool z80_peep::rule_superopt_dead_bc_store_copy(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+    for (size_t k = i; k <= i + 3; ++k) {
+        if (!lines_[k].label.empty())
+            return false;
+    }
+
+    std::string dst;
+    std::string src;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "b" || trim(src) != "h") {
+        return false;
+    }
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "c" || trim(src) != "l") {
+        return false;
+    }
+
+    std::string lo_dst;
+    std::string lo_src;
+    std::string hi_dst;
+    std::string hi_src;
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, lo_dst, lo_src) ||
+        trim(lo_src) != "l") {
+        return false;
+    }
+    if (lines_[i + 3].mnemonic != "ld" ||
+        !split_ld(lines_[i + 3].operands, hi_dst, hi_src) ||
+        trim(hi_src) != "h") {
+        return false;
+    }
+
+    lo_dst = trim(lo_dst);
+    hi_dst = trim(hi_dst);
+    if (is_plain_8bit_reg(lo_dst) || is_plain_8bit_reg(hi_dst))
+        return false;
+    if (operand_mentions_pair_or_bytes(lo_dst, "bc", 'c', 'b') ||
+        operand_mentions_pair_or_bytes(hi_dst, "bc", 'c', 'b') ||
+        operand_mentions_pair_or_bytes(lo_dst, "hl", 'l', 'h') ||
+        operand_mentions_pair_or_bytes(hi_dst, "hl", 'l', 'h')) {
+        return false;
+    }
+    if (!path_overwrites_pair_before_read(lines_, i + 4, "bc", 'c', 'b'))
+        return false;
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 2));
+    return true;
+}
+
+bool z80_peep::rule_superopt_lowbyte_zero_extend_to_de(size_t i) {
+    if (i + 6 >= lines_.size())
+        return false;
+    for (size_t k = i; k <= i + 6; ++k) {
+        if (!lines_[k].label.empty())
+            return false;
+    }
+
+    auto is_ld_exact = [&](size_t idx,
+                           const std::string &want_dst,
+                           const std::string &want_src) {
+        if (lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        return split_ld(lines_[idx].operands, dst, src) &&
+               trim(dst) == want_dst && trim(src) == want_src;
+    };
+
+    if (!is_ld_exact(i, "a", "h"))
+        return false;
+    if (lines_[i + 1].mnemonic != "and" ||
+        !immediate_is(lines_[i + 1].operands, 0)) {
+        return false;
+    }
+    if (!is_ld_exact(i + 2, "h", "a") ||
+        !is_ld_exact(i + 3, "b", "h") ||
+        !is_ld_exact(i + 4, "c", "l") ||
+        !is_ld_exact(i + 5, "d", "b") ||
+        !is_ld_exact(i + 6, "e", "c")) {
+        return false;
+    }
+
+    if (!path_overwrites_hl_before_read(lines_, i + 7))
+        return false;
+    if (!path_overwrites_bc_before_read_or_call(lines_, i + 7))
+        return false;
+
+    lines_[i] = asm_line::parse("\tand\t#0");
+    lines_[i + 1] = asm_line::parse("\tld\td, a");
+    lines_[i + 2] = asm_line::parse("\tld\te, l");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 3),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 7));
+    return true;
+}
+
+bool z80_peep::rule_superopt_ix_word_inc_direct(size_t i) {
     if (i + 4 >= lines_.size())
         return false;
     for (size_t k = 0; k < 5; ++k) {
@@ -3780,6 +10020,8 @@ bool z80_peep::rule_superopt_ix_word_inc_direct(size_t i) {
     }
     if (!flags_overwritten_before_read_or_escape(lines_, i + 5))
         return false;
+    if (!hl_dead_before_read_or_modern_return(lines_, i + 5))
+        return false;
 
     std::string done;
     for (int n = 0;; ++n) {
@@ -3798,6 +10040,136 @@ bool z80_peep::rule_superopt_ix_word_inc_direct(size_t i) {
 
     lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
                  lines_.begin() + static_cast<std::ptrdiff_t>(i + 5));
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                  repl.begin(), repl.end());
+    return true;
+}
+
+bool z80_peep::rule_superopt_ix_word_add1_direct(size_t i) {
+    if (i + 5 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 6; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+
+    std::string dst, src;
+    int lo_load = 0;
+    int hi_load = 0;
+    int lo_store = 0;
+    int hi_store = 0;
+
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "l" ||
+        !parse_ix_ref(trim(src), lo_load)) {
+        return false;
+    }
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "h" ||
+        !parse_ix_ref(trim(src), hi_load)) {
+        return false;
+    }
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "de" || !immediate_is(src, 1)) {
+        return false;
+    }
+    if (lines_[i + 3].mnemonic != "add" ||
+        !split_ld(lines_[i + 3].operands, dst, src) ||
+        trim(dst) != "hl" || trim(src) != "de") {
+        return false;
+    }
+    if (lines_[i + 4].mnemonic != "ld" ||
+        !split_ld(lines_[i + 4].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), lo_store) ||
+        trim(src) != "l") {
+        return false;
+    }
+    if (lines_[i + 5].mnemonic != "ld" ||
+        !split_ld(lines_[i + 5].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), hi_store) ||
+        trim(src) != "h") {
+        return false;
+    }
+    if (hi_load != lo_load + 1 ||
+        lo_store != lo_load ||
+        hi_store != hi_load) {
+        return false;
+    }
+    if (!flags_overwritten_before_read_or_escape(lines_, i + 6))
+        return false;
+    if (!hl_dead_before_read_or_modern_return(lines_, i + 6))
+        return false;
+    if (!path_overwrites_pair_before_read(lines_, i + 6, "de", 'e', 'd'))
+        return false;
+
+    std::string done;
+    for (int n = 0;; ++n) {
+        done = "__xopt_inc16_" + std::to_string(n);
+        if (find_label_index(lines_, done) == lines_.size())
+            break;
+    }
+
+    const std::string lo_ref = std::to_string(lo_load) + "(ix)";
+    const std::string hi_ref = std::to_string(hi_load) + "(ix)";
+    std::vector<asm_line> repl;
+    repl.push_back(asm_line::parse("\tinc\t" + lo_ref));
+    repl.push_back(asm_line::parse("\tjr\tnz, " + done));
+    repl.push_back(asm_line::parse("\tinc\t" + hi_ref));
+    repl.push_back(asm_line::parse(done + ":"));
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 6));
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                  repl.begin(), repl.end());
+    return true;
+}
+
+bool z80_peep::rule_add_hl_de_one_to_inc(size_t i) {
+    if (i + 1 >= lines_.size())
+        return false;
+    if (!lines_[i].label.empty() || !lines_[i + 1].label.empty())
+        return false;
+
+    std::string dst, src;
+    int value = 0;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        !parse_immediate_value(src, value)) {
+        return false;
+    }
+    const std::string pair = trim(dst);
+    if (pair != "bc" && pair != "de")
+        return false;
+    if (value < -3 || value > 3 || value == 0)
+        return false;
+
+    if (lines_[i + 1].mnemonic != "add" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "hl" || trim(src) != pair) {
+        return false;
+    }
+    if (!flags_overwritten_before_read_or_escape(lines_, i + 2))
+        return false;
+
+    const char lo = pair == "bc" ? 'c' : 'e';
+    const char hi = pair == "bc" ? 'b' : 'd';
+    if (!pair_value_dead_or_call_or_modern_return_before_read(
+            lines_, i + 2, pair, lo, hi)) {
+        return false;
+    }
+
+    const int count = value > 0 ? value : -value;
+    std::vector<asm_line> repl;
+    repl.reserve(static_cast<size_t>(count));
+    const char *op = value > 0 ? "inc" : "dec";
+    for (int n = 0; n < count; ++n)
+        repl.push_back(asm_line::parse(std::string("\t") + op + "\thl"));
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 2));
     lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
                   repl.begin(), repl.end());
     return true;
@@ -3835,14 +10207,948 @@ bool z80_peep::rule_superopt_ix_byte_inc_direct(size_t i) {
         return false;
     }
 
-    if (!a_overwritten_before_read(lines_, i + 3) ||
-        !flags_overwritten_before_read_or_escape(lines_, i + 3)) {
+    if (!a_overwritten_or_call_before_read(lines_, i + 3) ||
+        !flags_overwritten_or_call_before_read(lines_, i + 3)) {
         return false;
     }
 
     lines_[i] = asm_line::parse("\tinc\t" + std::to_string(load_off) + "(ix)");
     lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1),
                  lines_.begin() + static_cast<std::ptrdiff_t>(i + 3));
+    return true;
+}
+
+bool z80_peep::rule_ix_byte_inc_test_direct(size_t i) {
+    if (i + 4 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 5; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+
+    std::string dst;
+    std::string src;
+    int load_off = 0;
+    int store_off = 0;
+    int value = 0;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "a" ||
+        !parse_ix_ref(trim(src), load_off)) {
+        return false;
+    }
+    if (lines_[i + 1].mnemonic != "add" ||
+        !parse_accumulator_immediate_alu(lines_[i + 1], "add", value) ||
+        u8_value(value) != 1) {
+        return false;
+    }
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), store_off) ||
+        trim(src) != "a" ||
+        store_off != load_off) {
+        return false;
+    }
+    if (!is_or_a_self(lines_[i + 3]))
+        return false;
+
+    std::string cc;
+    std::string target;
+    if (!split_conditional_branch_target(lines_[i + 4], cc, target) ||
+        (cc != "z" && cc != "nz")) {
+        return false;
+    }
+
+    const std::string ref = std::to_string(load_off) + "(ix)";
+    lines_[i] = asm_line::parse("\tinc\t" + ref);
+    lines_[i + 1] = asm_line::parse("\tld\ta, " + ref);
+    lines_[i + 2] = lines_[i + 3];
+    lines_[i + 3] = lines_[i + 4];
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+    return true;
+}
+
+bool z80_peep::rule_reg_byte_inc_dec_direct(size_t i) {
+    if (i + 2 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 3; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+
+    std::string dst;
+    std::string src;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "a") {
+        return false;
+    }
+    const std::string reg = trim(src);
+    if (!is_plain_8bit_reg(reg) || reg == "a")
+        return false;
+
+    const bool is_inc = lines_[i + 1].mnemonic == "add";
+    const bool is_dec = lines_[i + 1].mnemonic == "sub";
+    if (!is_inc && !is_dec)
+        return false;
+    if (is_inc) {
+        std::string alu_dst;
+        std::string alu_src;
+        if (!split_ld(lines_[i + 1].operands, alu_dst, alu_src) ||
+            trim(alu_dst) != "a" || !immediate_is(alu_src, 1)) {
+            return false;
+        }
+    } else if (!immediate_is(lines_[i + 1].operands, 1)) {
+        return false;
+    }
+
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != reg || trim(src) != "a") {
+        return false;
+    }
+
+    if (!a_overwritten_or_call_before_read(lines_, i + 3) ||
+        !flags_overwritten_or_call_before_read(lines_, i + 3)) {
+        return false;
+    }
+
+    lines_[i] = asm_line::parse(
+        std::string("\t") + (is_inc ? "inc\t" : "dec\t") + reg);
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 3));
+    return true;
+}
+
+bool z80_peep::rule_divuint_remainder_bc_restore_elide(size_t i) {
+    if (i + 8 >= lines_.size())
+        return false;
+    for (size_t k = 1; k <= 8; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+    if (lines_[i].mnemonic != "call" ||
+        trim(lines_[i].operands) != "__divuint") {
+        return false;
+    }
+
+    auto is_ld = [&](size_t idx, const char *dst_expected,
+                     const char *src_expected) {
+        if (lines_[idx].mnemonic != "ld")
+            return false;
+        std::string dst;
+        std::string src;
+        if (!split_ld(lines_[idx].operands, dst, src))
+            return false;
+        return trim(dst) == dst_expected && trim(src) == src_expected;
+    };
+
+    if (!is_ld(i + 1, "b", "h") ||
+        !is_ld(i + 2, "c", "l") ||
+        !is_ld(i + 5, "h", "b") ||
+        !is_ld(i + 6, "l", "c") ||
+        !is_ld(i + 7, "a", "l")) {
+        return false;
+    }
+    std::string final_dst;
+    std::string final_src;
+    if (lines_[i + 8].mnemonic != "ld" ||
+        !split_ld(lines_[i + 8].operands, final_dst, final_src)) {
+        return false;
+    }
+    final_dst = trim(final_dst);
+    final_src = trim(final_src);
+    if ((final_dst != "b" && final_dst != "c") || final_src != "a")
+        return false;
+
+    std::string dst3, src3, dst4, src4;
+    if (lines_[i + 3].mnemonic != "ld" ||
+        lines_[i + 4].mnemonic != "ld" ||
+        !split_ld(lines_[i + 3].operands, dst3, src3) ||
+        !split_ld(lines_[i + 4].operands, dst4, src4) ||
+        trim(src3) != "e" || trim(src4) != "d") {
+        return false;
+    }
+    dst3 = trim(dst3);
+    dst4 = trim(dst4);
+    if (operand_has_token(dst3, "a") || operand_has_token(dst3, "b") ||
+        operand_has_token(dst3, "c") || operand_has_token(dst3, "h") ||
+        operand_has_token(dst3, "l") || operand_has_token(dst3, "bc") ||
+        operand_has_token(dst3, "hl") ||
+        operand_has_token(dst4, "a") || operand_has_token(dst4, "b") ||
+        operand_has_token(dst4, "c") || operand_has_token(dst4, "h") ||
+        operand_has_token(dst4, "l") || operand_has_token(dst4, "bc") ||
+        operand_has_token(dst4, "hl")) {
+        return false;
+    }
+
+    if (final_dst == "c") {
+        lines_[i + 2] = lines_[i + 3];
+        lines_[i + 3] = lines_[i + 4];
+        lines_[i + 4] = lines_[i + 7];
+        lines_[i + 5] = lines_[i + 8];
+        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 6),
+                     lines_.begin() + static_cast<std::ptrdiff_t>(i + 9));
+        return true;
+    }
+
+    const bool c_dead_after = c_overwritten_or_call_before_read(lines_, i + 9);
+    lines_[i + 1] = c_dead_after ? lines_[i + 3] : lines_[i + 2];
+    lines_[i + 2] = c_dead_after ? lines_[i + 4] : lines_[i + 3];
+    lines_[i + 3] = c_dead_after ? lines_[i + 7] : lines_[i + 4];
+    lines_[i + 4] = c_dead_after ? lines_[i + 8] : lines_[i + 7];
+    if (!c_dead_after)
+        lines_[i + 5] = lines_[i + 8];
+    lines_.erase(lines_.begin() +
+                     static_cast<std::ptrdiff_t>(i + (c_dead_after ? 5 : 6)),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 9));
+    return true;
+}
+
+bool z80_peep::rule_ix_byte_dec_direct(size_t i) {
+    if (i + 2 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 3; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+
+    std::string dst;
+    std::string src;
+    int load_off = 0;
+    int store_off = 0;
+
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "a" ||
+        !parse_ix_ref(trim(src), load_off)) {
+        return false;
+    }
+    if (lines_[i + 1].mnemonic != "sub" ||
+        !immediate_is(lines_[i + 1].operands, 1)) {
+        return false;
+    }
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), store_off) ||
+        trim(src) != "a" ||
+        store_off != load_off) {
+        return false;
+    }
+
+    if (!a_overwritten_or_call_before_read(lines_, i + 3) ||
+        !flags_overwritten_or_call_before_read(lines_, i + 3)) {
+        return false;
+    }
+
+    lines_[i] = asm_line::parse("\tdec\t" + std::to_string(load_off) + "(ix)");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 3));
+    return true;
+}
+
+bool z80_peep::rule_reg_byte_add_shuttle_elide(size_t i) {
+    if (i + 5 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 6; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+
+    std::string d0, s0, d1, s1, d2, s2, d3, s3, d4, s4, d5, s5;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, d0, s0) ||
+        lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, d1, s1) ||
+        lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, d2, s2) ||
+        lines_[i + 3].mnemonic != "ld" ||
+        !split_ld(lines_[i + 3].operands, d3, s3) ||
+        lines_[i + 4].mnemonic != "add" ||
+        !split_ld(lines_[i + 4].operands, d4, s4) ||
+        lines_[i + 5].mnemonic != "ld" ||
+        !split_ld(lines_[i + 5].operands, d5, s5)) {
+        return false;
+    }
+
+    d0 = trim(d0); s0 = trim(s0);
+    d1 = trim(d1); s1 = trim(s1);
+    d2 = trim(d2); s2 = trim(s2);
+    d3 = trim(d3); s3 = trim(s3);
+    d4 = trim(d4); s4 = trim(s4);
+    d5 = trim(d5); s5 = trim(s5);
+
+    if (d0 != "a" || !is_plain_8bit_reg(s0) || s0 == "a" ||
+        d1 != "e" || s1 != "a" ||
+        d2 != "d" ||
+        d3 != "a" || s3 != "e" ||
+        d4 != "a" || s4 != "d" ||
+        d5 != s0 || s5 != "a") {
+        return false;
+    }
+    if (operand_has_token(s2, "a") || operand_has_token(s2, "d") ||
+        operand_has_token(s2, "e")) {
+        return false;
+    }
+
+    int ignored = 0;
+    const bool supported_src =
+        is_plain_8bit_reg(s2) || is_immediate_operand(s2) ||
+        is_numeric_literal(s2) || parse_ixiy_ref(s2, ignored) ||
+        s2 == "(hl)";
+    if (!supported_src)
+        return false;
+
+    if (!pair_value_dead_or_call_or_modern_return_before_read(
+            lines_, i + 6, "de", 'e', 'd')) {
+        return false;
+    }
+
+    lines_[i + 1] = asm_line::parse("\tadd\ta, " + s2);
+    lines_[i + 2] = asm_line::parse("\tld\t" + s0 + ", a");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 3),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 6));
+    return true;
+}
+
+bool z80_peep::rule_byte_addsub_shuttle_elide(size_t i) {
+    if (i + 4 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 5; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+
+    std::string d0, s0, d1, s1, d2, s2, d3, s3, d4, s4;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, d0, s0) ||
+        lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, d1, s1) ||
+        lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, d2, s2) ||
+        !split_ld(lines_[i + 3].operands, d3, s3) ||
+        lines_[i + 4].mnemonic != "ld" ||
+        !split_ld(lines_[i + 4].operands, d4, s4)) {
+        return false;
+    }
+
+    d0 = trim(d0); s0 = trim(s0);
+    d1 = trim(d1); s1 = trim(s1);
+    d2 = trim(d2); s2 = trim(s2);
+    d3 = trim(d3); s3 = trim(s3);
+    d4 = trim(d4); s4 = trim(s4);
+
+    if (d0 != "e" || d1 != "d" ||
+        d2 != "a" || s2 != "e" ||
+        d3 != "a" || s3 != "d" ||
+        d4 != s0 || s4 != "a") {
+        return false;
+    }
+    if (lines_[i + 3].mnemonic != "add" &&
+        lines_[i + 3].mnemonic != "sub") {
+        return false;
+    }
+    if (operand_has_token(s1, "d") || operand_has_token(s1, "e"))
+        return false;
+
+    int ignored = 0;
+    const bool supported_dst =
+        is_plain_8bit_reg(s0) || parse_ixiy_ref(s0, ignored) ||
+        s0 == "(hl)";
+    const bool supported_rhs =
+        is_plain_8bit_reg(s1) || is_immediate_operand(s1) ||
+        is_numeric_literal(s1) || parse_ixiy_ref(s1, ignored) ||
+        s1 == "(hl)";
+    if (!supported_dst || !supported_rhs)
+        return false;
+
+    if (!pair_value_dead_or_call_or_modern_return_before_read(
+            lines_, i + 5, "de", 'e', 'd')) {
+        return false;
+    }
+
+    lines_[i] = asm_line::parse("\tld\ta, " + s0);
+    lines_[i + 1] = asm_line::parse(
+        "\t" + lines_[i + 3].mnemonic + "\ta, " + s1);
+    lines_[i + 2] = asm_line::parse("\tld\t" + s0 + ", a");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 3),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 5));
+    return true;
+}
+
+bool z80_peep::rule_byte_addsub_a_to_d_shuttle_elide(size_t i) {
+    if (i + 5 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 6; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+
+    std::string d0, s0, d1, s1, d2, s2, d3, s3, d4, s4, d5, s5;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, d0, s0) ||
+        lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, d1, s1) ||
+        lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, d2, s2) ||
+        lines_[i + 3].mnemonic != "ld" ||
+        !split_ld(lines_[i + 3].operands, d3, s3) ||
+        !split_ld(lines_[i + 4].operands, d4, s4) ||
+        lines_[i + 5].mnemonic != "ld" ||
+        !split_ld(lines_[i + 5].operands, d5, s5)) {
+        return false;
+    }
+
+    d0 = trim(d0); s0 = trim(s0);
+    d1 = trim(d1); s1 = trim(s1);
+    d2 = trim(d2); s2 = trim(s2);
+    d3 = trim(d3); s3 = trim(s3);
+    d4 = trim(d4); s4 = trim(s4);
+    d5 = trim(d5); s5 = trim(s5);
+
+    if (d0 != "e" ||
+        d1 != "a" ||
+        d2 != "d" || s2 != "a" ||
+        d3 != "a" || s3 != "e" ||
+        d4 != "a" || s4 != "d" ||
+        d5 != s0 || s5 != "a") {
+        return false;
+    }
+    if (lines_[i + 4].mnemonic != "add" &&
+        lines_[i + 4].mnemonic != "sub") {
+        return false;
+    }
+    if (operand_has_token(s0, "a") || operand_has_token(s0, "d") ||
+        operand_has_token(s0, "e") || operand_has_token(s1, "a") ||
+        operand_has_token(s1, "d") || operand_has_token(s1, "e")) {
+        return false;
+    }
+
+    int ignored = 0;
+    const bool supported_dst =
+        is_plain_8bit_reg(s0) || parse_ixiy_ref(s0, ignored) ||
+        s0 == "(hl)";
+    const bool supported_rhs =
+        (is_plain_8bit_reg(s1) && s1 != "a") ||
+        is_immediate_operand(s1) || is_numeric_literal(s1) ||
+        parse_ixiy_ref(s1, ignored) || s1 == "(hl)";
+    if (!supported_dst || !supported_rhs)
+        return false;
+    if (s0 == "(hl)" && s1 == "(hl)")
+        return false;
+
+    if (!pair_value_dead_or_call_or_modern_return_before_read(
+            lines_, i + 6, "de", 'e', 'd')) {
+        return false;
+    }
+
+    lines_[i] = asm_line::parse("\tld\ta, " + s0);
+    lines_[i + 1] = asm_line::parse(
+        "\t" + lines_[i + 4].mnemonic + "\ta, " + s1);
+    lines_[i + 2] = asm_line::parse("\tld\t" + s0 + ", a");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 3),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 6));
+    return true;
+}
+
+bool z80_peep::rule_dead_d_in_byte_mul10(size_t i) {
+    if (i + 4 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 5; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+    if (lines_[i].mnemonic != "ld" || trim(lines_[i].operands) != "e, a" ||
+        lines_[i + 1].mnemonic != "add" ||
+        trim(lines_[i + 1].operands) != "a, a" ||
+        lines_[i + 2].mnemonic != "add" ||
+        trim(lines_[i + 2].operands) != "a, a" ||
+        lines_[i + 3].mnemonic != "ld" ||
+        trim(lines_[i + 3].operands) != "d, a" ||
+        lines_[i + 4].mnemonic != "add" ||
+        trim(lines_[i + 4].operands) != "a, e") {
+        return false;
+    }
+    if (!pair_value_dead_or_call_or_modern_return_before_read(
+            lines_, i + 5, "de", 'e', 'd')) {
+        return false;
+    }
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 3));
+    return true;
+}
+
+bool z80_peep::rule_ix_byte_or_mask_set_direct(size_t i) {
+    if (i + 2 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 3; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+
+    std::string dst;
+    std::string src;
+    int load_off = 0;
+    int store_off = 0;
+    int mask = 0;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "a" ||
+        !parse_ix_ref(trim(src), load_off)) {
+        return false;
+    }
+    if (lines_[i + 1].mnemonic != "or")
+        return false;
+    const std::string ops = trim(lines_[i + 1].operands);
+    if (!parse_immediate_value(ops, mask)) {
+        if (!split_ld(ops, dst, src) ||
+            trim(dst) != "a" ||
+            !parse_immediate_value(src, mask)) {
+            return false;
+        }
+    }
+    mask = u8_value(mask);
+    if (mask == 0 || (mask & (mask - 1)) != 0)
+        return false;
+
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), store_off) ||
+        trim(src) != "a" ||
+        store_off != load_off) {
+        return false;
+    }
+    if (!a_overwritten_before_read(lines_, i + 3) ||
+        !flags_overwritten_before_read_or_escape(lines_, i + 3)) {
+        return false;
+    }
+
+    int bit = 0;
+    while (((mask >> bit) & 1) == 0)
+        ++bit;
+    lines_[i] = asm_line::parse(
+        "\tset\t" + std::to_string(bit) + ", " +
+        std::to_string(load_off) + "(ix)");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 3));
+    return true;
+}
+
+bool z80_peep::rule_ix_byte_mul10_spill_elide(size_t i) {
+    if (i + 14 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 15; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+
+    auto is_add_a_a = [](const asm_line &line) {
+        if (line.mnemonic != "add")
+            return false;
+        const std::string ops = trim(line.operands);
+        return ops == "a, a" || ops == "a,a";
+    };
+    auto match_ld = [&](size_t idx, const std::string &want_dst,
+                        const std::string &want_src) {
+        std::string dst;
+        std::string src;
+        return lines_[idx].mnemonic == "ld" &&
+               split_ld(lines_[idx].operands, dst, src) &&
+               trim(dst) == want_dst &&
+               trim(src) == want_src;
+    };
+
+    if (i + 17 < lines_.size()) {
+        bool labels_ok = true;
+        for (size_t k = 15; k < 18; ++k) {
+            if (!lines_[i + k].label.empty()) {
+                labels_ok = false;
+                break;
+            }
+        }
+        std::string dst2;
+        std::string src2;
+        int value2_off = 0;
+        int digit_off = 0;
+        int digit_tmp_off = 0;
+        if (labels_ok &&
+            lines_[i].mnemonic == "ld" &&
+            split_ld(lines_[i].operands, dst2, src2) &&
+            trim(dst2) == "a" &&
+            parse_ix_ref(trim(src2), value2_off)) {
+            const std::string value2_ref = std::to_string(value2_off) + "(ix)";
+            if (is_add_a_a(lines_[i + 1]) &&
+                match_ld(i + 2, "e", "a") &&
+                is_add_a_a(lines_[i + 3]) &&
+                is_add_a_a(lines_[i + 4]) &&
+                match_ld(i + 5, "d", "a") &&
+                lines_[i + 6].mnemonic == "add" &&
+                (trim(lines_[i + 6].operands) == "a, e" ||
+                 trim(lines_[i + 6].operands) == "a,e") &&
+                match_ld(i + 7, value2_ref, "a") &&
+                lines_[i + 8].mnemonic == "ld" &&
+                split_ld(lines_[i + 8].operands, dst2, src2) &&
+                trim(dst2) == "a" &&
+                parse_ix_ref(trim(src2), digit_off) &&
+                lines_[i + 9].mnemonic == "sub" &&
+                immediate_is(trim(lines_[i + 9].operands), 48) &&
+                lines_[i + 10].mnemonic == "ld" &&
+                split_ld(lines_[i + 10].operands, dst2, src2) &&
+                parse_ix_ref(trim(dst2), digit_tmp_off) &&
+                trim(src2) == "a") {
+                const std::string digit_ref = std::to_string(digit_off) + "(ix)";
+                const std::string digit_tmp_ref =
+                    std::to_string(digit_tmp_off) + "(ix)";
+                if (digit_tmp_off != value2_off &&
+                    digit_tmp_off != digit_off &&
+                    match_ld(i + 11, "a", value2_ref) &&
+                    match_ld(i + 12, "e", "a") &&
+                    match_ld(i + 13, "a", digit_tmp_ref) &&
+                    match_ld(i + 14, "d", "a") &&
+                    match_ld(i + 15, "a", "e") &&
+                    lines_[i + 16].mnemonic == "add" &&
+                    (trim(lines_[i + 16].operands) == "a, d" ||
+                     trim(lines_[i + 16].operands) == "a,d") &&
+                    match_ld(i + 17, value2_ref, "a")) {
+                    bool tmp_dead = true;
+                    for (size_t j = i + 18; j < lines_.size(); ++j) {
+                        if (lines_[j].operands.find(digit_tmp_ref) !=
+                            std::string::npos) {
+                            tmp_dead = false;
+                            break;
+                        }
+                    }
+                    if (tmp_dead) {
+                        std::vector<asm_line> repl = {
+                            asm_line::parse("\tld\ta, " + value2_ref),
+                            asm_line::parse("\tadd\ta, a"),
+                            asm_line::parse("\tld\te, a"),
+                            asm_line::parse("\tadd\ta, a"),
+                            asm_line::parse("\tadd\ta, a"),
+                            asm_line::parse("\tadd\ta, e"),
+                            asm_line::parse("\tld\te, a"),
+                            asm_line::parse("\tld\ta, " + digit_ref),
+                            asm_line::parse("\tsub\t#48"),
+                            asm_line::parse("\tld\td, a"),
+                            asm_line::parse("\tadd\ta, e"),
+                            asm_line::parse("\tld\t" + value2_ref + ", a"),
+                        };
+                        lines_.erase(lines_.begin() +
+                                         static_cast<std::ptrdiff_t>(i),
+                                     lines_.begin() +
+                                         static_cast<std::ptrdiff_t>(i + 18));
+                        lines_.insert(lines_.begin() +
+                                          static_cast<std::ptrdiff_t>(i),
+                                      repl.begin(), repl.end());
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    std::string dst;
+    std::string src;
+    int value_off = 0;
+    int temp2_off = 0;
+    int temp8_off = 0;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "a" ||
+        !parse_ix_ref(trim(src), value_off)) {
+        return false;
+    }
+    const std::string value_ref = std::to_string(value_off) + "(ix)";
+    if (!is_add_a_a(lines_[i + 1]))
+        return false;
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), temp2_off) ||
+        trim(src) != "a") {
+        return false;
+    }
+    if (!match_ld(i + 3, "a", value_ref) ||
+        !is_add_a_a(lines_[i + 4]) ||
+        !is_add_a_a(lines_[i + 5]) ||
+        !is_add_a_a(lines_[i + 6])) {
+        return false;
+    }
+    if (lines_[i + 7].mnemonic != "ld" ||
+        !split_ld(lines_[i + 7].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), temp8_off) ||
+        trim(src) != "a") {
+        return false;
+    }
+    if (temp2_off == value_off || temp8_off == value_off || temp2_off == temp8_off)
+        return false;
+
+    const std::string temp2_ref = std::to_string(temp2_off) + "(ix)";
+    const std::string temp8_ref = std::to_string(temp8_off) + "(ix)";
+    if (!match_ld(i + 8, "a", temp2_ref) ||
+        !match_ld(i + 9, "e", "a") ||
+        !match_ld(i + 10, "a", temp8_ref) ||
+        !match_ld(i + 11, "d", "a") ||
+        !match_ld(i + 12, "a", "e") ||
+        !match_ld(i + 14, value_ref, "a")) {
+        return false;
+    }
+    if (lines_[i + 13].mnemonic != "add") {
+        return false;
+    }
+    {
+        const std::string ops = trim(lines_[i + 13].operands);
+        if (ops != "a, d" && ops != "a,d")
+            return false;
+    }
+
+    for (size_t j = i + 15; j < lines_.size(); ++j) {
+        if (lines_[j].operands.find(temp2_ref) != std::string::npos ||
+            lines_[j].operands.find(temp8_ref) != std::string::npos) {
+            return false;
+        }
+    }
+
+    std::vector<asm_line> repl = {
+        asm_line::parse("\tld\ta, " + value_ref),
+        asm_line::parse("\tadd\ta, a"),
+        asm_line::parse("\tld\te, a"),
+        asm_line::parse("\tadd\ta, a"),
+        asm_line::parse("\tadd\ta, a"),
+        asm_line::parse("\tld\td, a"),
+        asm_line::parse("\tadd\ta, e"),
+        asm_line::parse("\tld\t" + value_ref + ", a"),
+    };
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 15));
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                  repl.begin(), repl.end());
+    return true;
+}
+
+bool z80_peep::rule_ix_byte_add_spill_elide(size_t i) {
+    if (i + 6 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 7; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+
+    auto match_ld = [&](size_t idx, const std::string &want_dst,
+                        const std::string &want_src) {
+        std::string dst;
+        std::string src;
+        return lines_[idx].mnemonic == "ld" &&
+               split_ld(lines_[idx].operands, dst, src) &&
+               trim(dst) == want_dst &&
+               trim(src) == want_src;
+    };
+
+    std::string dst;
+    std::string src;
+    int lhs_off = 0;
+    int rhs_off = 0;
+    int out_off = 0;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "a" ||
+        !parse_ix_ref(trim(src), lhs_off)) {
+        return false;
+    }
+    if (!match_ld(i + 1, "e", "a"))
+        return false;
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "a" ||
+        !parse_ix_ref(trim(src), rhs_off)) {
+        return false;
+    }
+    if (!match_ld(i + 3, "d", "a") ||
+        !match_ld(i + 4, "a", "e")) {
+        return false;
+    }
+    if (lines_[i + 5].mnemonic != "add") {
+        return false;
+    }
+    {
+        const std::string ops = trim(lines_[i + 5].operands);
+        if (ops != "a, d" && ops != "a,d")
+            return false;
+    }
+    if (lines_[i + 6].mnemonic != "ld" ||
+        !split_ld(lines_[i + 6].operands, dst, src) ||
+        !parse_ix_ref(trim(dst), out_off) ||
+        trim(src) != "a") {
+        return false;
+    }
+    auto de_overwritten_before_read_linear = [&](size_t start) {
+        const size_t end = std::min(lines_.size(), start + 16);
+        for (size_t k = start; k < end; ++k) {
+            const asm_line &line = lines_[k];
+            if (!line.label.empty() || is_section_directive(line))
+                return false;
+            if (line.mnemonic.empty())
+                continue;
+            if (overwrites_pair_without_reading_it(lines_, k, "de", 'e', 'd'))
+                return true;
+
+            const std::string ops = trim(line.operands);
+            const std::string &m = line.mnemonic;
+            if (m == "push" || m == "pop") {
+                if (operand_mentions_pair_or_bytes(ops, "de", 'e', 'd'))
+                    return false;
+                continue;
+            }
+            if (m == "call" || m == "ret" || m == "reti" || m == "retn" ||
+                m == "rst" || m == "jp" || m == "jr" || m == "djnz" ||
+                m == "ex" || m == "exx") {
+                return false;
+            }
+            if (operand_mentions_pair_or_bytes(ops, "de", 'e', 'd'))
+                return false;
+        }
+        return false;
+    };
+
+    if (!path_overwrites_pair_before_read(lines_, i + 7, "de", 'e', 'd') &&
+        !de_overwritten_before_read_linear(i + 7)) {
+        return false;
+    }
+
+    const std::string lhs_ref = std::to_string(lhs_off) + "(ix)";
+    const std::string rhs_ref = std::to_string(rhs_off) + "(ix)";
+    const std::string out_ref = std::to_string(out_off) + "(ix)";
+    std::vector<asm_line> repl = {
+        asm_line::parse("\tld\ta, " + lhs_ref),
+        asm_line::parse("\tadd\ta, " + rhs_ref),
+        asm_line::parse("\tld\t" + out_ref + ", a"),
+    };
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 7));
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                  repl.begin(), repl.end());
+    return true;
+}
+
+bool z80_peep::rule_ix_byte_add_spill_branch_elide(size_t i) {
+    if (i + 7 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 8; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+
+    auto match_ld = [&](size_t idx, const std::string &want_dst,
+                        const std::string &want_src) {
+        std::string dst;
+        std::string src;
+        return lines_[idx].mnemonic == "ld" &&
+               split_ld(lines_[idx].operands, dst, src) &&
+               trim(dst) == want_dst &&
+               trim(src) == want_src;
+    };
+
+    std::string dst;
+    std::string src;
+    int lhs_off = 0;
+    int rhs_off = 0;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "a" ||
+        !parse_ix_ref(trim(src), lhs_off)) {
+        return false;
+    }
+    if (!match_ld(i + 1, "e", "a"))
+        return false;
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "a" ||
+        !parse_ix_ref(trim(src), rhs_off)) {
+        return false;
+    }
+    if (!match_ld(i + 3, "d", "a") ||
+        !match_ld(i + 4, "a", "e")) {
+        return false;
+    }
+    if (lines_[i + 5].mnemonic != "add") {
+        return false;
+    }
+    {
+        const std::string ops = trim(lines_[i + 5].operands);
+        if (ops != "a, d" && ops != "a,d")
+            return false;
+    }
+    if (!is_or_a_self(lines_[i + 6]))
+        return false;
+    std::string cc;
+    std::string target;
+    if (!split_conditional_branch_target(lines_[i + 7], cc, target) ||
+        (cc != "z" && cc != "nz")) {
+        return false;
+    }
+    if (!path_overwrites_pair_before_read(lines_, i + 7, "de", 'e', 'd'))
+        return false;
+
+    const std::string lhs_ref = std::to_string(lhs_off) + "(ix)";
+    const std::string rhs_ref = std::to_string(rhs_off) + "(ix)";
+    std::vector<asm_line> repl = {
+        asm_line::parse("\tld\ta, " + lhs_ref),
+        asm_line::parse("\tadd\ta, " + rhs_ref),
+        lines_[i + 6],
+        lines_[i + 7],
+    };
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 8));
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(i),
+                  repl.begin(), repl.end());
+    return true;
+}
+
+bool z80_peep::rule_unsigned_le_branch_fold(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 4; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+    if (lines_[i].mnemonic != "cp")
+        return false;
+
+    int limit = 0;
+    if (!parse_immediate_value(lines_[i].operands, limit))
+        return false;
+    limit = u8_value(limit);
+    if (limit == 0xff)
+        return false;
+
+    std::string cc_z;
+    std::string true_target;
+    if (!split_conditional_branch_target(lines_[i + 1], cc_z, true_target) ||
+        cc_z != "z") {
+        return false;
+    }
+    std::string cc_c;
+    std::string true_target_2;
+    if (!split_conditional_branch_target(lines_[i + 2], cc_c, true_target_2) ||
+        cc_c != "c" || true_target_2 != true_target) {
+        return false;
+    }
+    std::string false_target;
+    if (!parse_unconditional_jump(lines_[i + 3], false_target) ||
+        false_target == true_target) {
+        return false;
+    }
+
+    const size_t true_idx = find_label_index(lines_, true_target);
+    const size_t false_idx = find_label_index(lines_, false_target);
+    if (true_idx == lines_.size() || false_idx == lines_.size())
+        return false;
+    if (!flags_overwritten_before_read_or_escape(lines_, true_idx) ||
+        !flags_overwritten_before_read_or_escape(lines_, false_idx)) {
+        return false;
+    }
+
+    lines_[i].operands = "#" + std::to_string(limit + 1);
+    lines_[i + 1] = lines_[i + 2];
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2));
     return true;
 }
 
@@ -3876,6 +11182,145 @@ bool z80_peep::rule_superopt_ix_byte_load_forward(size_t i) {
     load = asm_line::parse(
         "\tld\t" + reg + ", " + std::to_string(offset) + "(ix)");
     lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1));
+    return true;
+}
+
+bool z80_peep::rule_superopt_ix_byte_alu_forward(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 4; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+
+    std::string dst;
+    std::string src;
+    int d_offset = 0;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "e") {
+        return false;
+    }
+    const std::string lhs_src = trim(src);
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "d" ||
+        !parse_ix_ref(trim(src), d_offset)) {
+        return false;
+    }
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "a" || trim(src) != "e") {
+        return false;
+    }
+
+    const std::string op = lines_[i + 3].mnemonic;
+    const std::string ops = trim(lines_[i + 3].operands);
+    if (op != "add" && op != "xor" && op != "sub" &&
+        op != "and" && op != "or" && op != "cp") {
+        return false;
+    }
+    if (op == "add") {
+        if (!is_accumulator_reg_alu(lines_[i + 3], "add", "d"))
+            return false;
+    } else if (ops != "d" && ops != "a,d" && ops != "a, d") {
+        return false;
+    }
+
+    if (!path_overwrites_pair_before_read(lines_, i + 4, "de", 'e', 'd'))
+        return false;
+
+    const std::string d_ref = std::to_string(d_offset) + "(ix)";
+    auto emit_op = [&](size_t idx) {
+        if (op == "add") {
+            lines_[idx] = asm_line::parse("\tadd\ta, " + d_ref);
+        } else {
+            lines_[idx] = asm_line::parse("\t" + op + "\t" + d_ref);
+        }
+    };
+
+    int e_offset = 0;
+    if (parse_ix_ref(lhs_src, e_offset)) {
+        const std::string e_ref = std::to_string(e_offset) + "(ix)";
+        lines_[i] = asm_line::parse("\tld\ta, " + e_ref);
+        emit_op(i + 1);
+        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                     lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+        return true;
+    }
+
+    if (operand_has_token(lhs_src, "d") || operand_has_token(lhs_src, "e") ||
+        operand_has_token(lhs_src, "de") || operand_has_token(lhs_src, "af")) {
+        return false;
+    }
+
+    if (lhs_src == "a") {
+        emit_op(i);
+        lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                     lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+        return true;
+    }
+
+    if (!is_plain_8bit_reg(lhs_src) && !is_immediate_operand(lhs_src) &&
+        !is_numeric_literal(lhs_src) && !uses_hl_indirect(lhs_src) &&
+        !uses_abs_indirect(lhs_src)) {
+        return false;
+    }
+
+    lines_[i] = asm_line::parse("\tld\ta, " + lhs_src);
+    emit_op(i + 1);
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+    return true;
+}
+
+bool z80_peep::rule_superopt_dead_a_zero_reg(size_t i) {
+    if (i + 2 >= lines_.size())
+        return false;
+    for (size_t k = 0; k < 3; ++k) {
+        if (!lines_[i + k].label.empty())
+            return false;
+    }
+
+    std::string dst;
+    std::string src;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "a") {
+        return false;
+    }
+    const std::string reg = trim(src);
+    if (!is_plain_8bit_reg(reg) || reg == "a")
+        return false;
+
+    bool and_zero = false;
+    if (lines_[i + 1].mnemonic == "and") {
+        if (immediate_is(lines_[i + 1].operands, 0)) {
+            and_zero = true;
+        } else {
+            std::string and_dst;
+            std::string and_src;
+            and_zero = split_ld(lines_[i + 1].operands, and_dst, and_src) &&
+                       trim(and_dst) == "a" && immediate_is(and_src, 0);
+        }
+    }
+    if (!and_zero)
+        return false;
+
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != reg || trim(src) != "a") {
+        return false;
+    }
+
+    if (!a_overwritten_before_read(lines_, i + 3) ||
+        !flags_overwritten_before_read_or_escape(lines_, i + 3)) {
+        return false;
+    }
+
+    lines_[i] = asm_line::parse("\tld\t" + reg + ", #0");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 3));
     return true;
 }
 
@@ -3919,16 +11364,14 @@ bool z80_peep::rule_superopt_hl_byte_load_forward(size_t i) {
                trim(line_dst) == want_dst && immediate_is(line_src, 0);
     };
 
-    if (reg == "l" && i + 2 < lines_.size() && lines_[i + 2].mnemonic == "ld") {
-        std::string next_dst, next_src;
-        if (split_ld(lines_[i + 2].operands, next_dst, next_src) &&
-            trim(next_dst) == "h" && immediate_is(next_src, 0)) {
-            return false;
-        }
-    }
     if (reg == "c" && is_ld_zero(i + 2, "b") &&
         ((is_ld_reg(i + 3, "h", "b") && is_ld_reg(i + 4, "l", "c")) ||
          (i + 3 < lines_.size() && is_or_a_self(lines_[i + 3])))) {
+        return false;
+    }
+    if (reg == "l" && is_ld_zero(i + 2, "h") &&
+        is_ld_reg(i + 3, "b", "h") &&
+        is_ld_reg(i + 4, "c", "l")) {
         return false;
     }
     if (!a_overwritten_before_read(lines_, i + 2))
@@ -4818,6 +12261,14 @@ bool z80_peep::rule_superopt_dead_bc_return_copy(size_t i) {
     if (i + 2 >= lines_.size())
         return false;
 
+    for (size_t scan = i; scan > 0;) {
+        const asm_line &prev = lines_[--scan];
+        if (is_spaghetti_helper_label(prev))
+            return false;
+        if (!prev.label.empty() || prev.mnemonic == "ret")
+            break;
+    }
+
     auto is_epilogue_from = [&](size_t pos) {
         auto next_mnemonic = [&](size_t &scan) -> const asm_line * {
             while (scan < lines_.size()) {
@@ -4880,6 +12331,194 @@ bool z80_peep::rule_superopt_dead_bc_return_copy(size_t i) {
 
     lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i),
                  lines_.begin() + static_cast<std::ptrdiff_t>(i + 2));
+    return true;
+}
+
+static bool is_de_direct_load_source(const std::string &raw) {
+    const std::string src = trim(raw);
+    if (is_immediate_operand(src) || is_numeric_literal(src))
+        return true;
+
+    if (src.size() < 3 || src.front() != '(' || src.back() != ')')
+        return false;
+
+    const std::string inner = lower_copy(trim(src.substr(1, src.size() - 2)));
+    if (inner.empty() || inner.find('(') != std::string::npos ||
+        inner.find(')') != std::string::npos ||
+        inner.find(',') != std::string::npos) {
+        return false;
+    }
+
+    return inner != "a" && inner != "af" && inner != "b" &&
+           inner != "bc" && inner != "c" && inner != "d" &&
+           inner != "de" && inner != "e" && inner != "h" &&
+           inner != "hl" && inner != "l" && inner != "ix" &&
+           inner != "iy" && inner != "sp";
+}
+
+bool z80_peep::rule_superopt_hl_via_bc_return_de_copy(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 3; ++j) {
+        if (!lines_[j].label.empty() || lines_[j].mnemonic != "ld")
+            return false;
+    }
+
+    std::string dst, src;
+    if (!split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "b" || trim(src) != "h") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "c" || trim(src) != "l") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "d" || trim(src) != "b") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 3].operands, dst, src) ||
+        trim(dst) != "e" || trim(src) != "c") {
+        return false;
+    }
+    if (!is_modern_return_tail(lines_, i + 4))
+        return false;
+
+    lines_[i] = asm_line::parse("\tld\td, h");
+    lines_[i + 1] = asm_line::parse("\tld\te, l");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+    return true;
+}
+
+bool z80_peep::rule_superopt_hl_load_return_de_direct(size_t i) {
+    if (i + 2 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 2; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    std::string dst, src;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "hl") {
+        return false;
+    }
+    src = trim(src);
+    if (!is_de_direct_load_source(src))
+        return false;
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "d" || trim(src) != "h") {
+        return false;
+    }
+    if (lines_[i + 2].mnemonic != "ld" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "e" || trim(src) != "l") {
+        return false;
+    }
+    if (!is_modern_return_tail(lines_, i + 3))
+        return false;
+
+    std::string hl_dst, hl_src;
+    split_ld(lines_[i].operands, hl_dst, hl_src);
+    lines_[i].operands = "de, " + trim(hl_src);
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 3));
+    return true;
+}
+
+bool z80_peep::rule_superopt_ix_word_return_de_direct(size_t i) {
+    if (i + 3 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 3; ++j) {
+        if (!lines_[j].label.empty() || lines_[j].mnemonic != "ld")
+            return false;
+    }
+
+    std::string l_dst, l_src, h_dst, h_src, d_dst, d_src, e_dst, e_src;
+    if (!split_ld(lines_[i].operands, l_dst, l_src) ||
+        trim(l_dst) != "l") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 1].operands, h_dst, h_src) ||
+        trim(h_dst) != "h") {
+        return false;
+    }
+    int l_off = 0;
+    int h_off = 0;
+    if (!parse_ix_ref(trim(l_src), l_off) ||
+        !parse_ix_ref(trim(h_src), h_off)) {
+        return false;
+    }
+    if (!split_ld(lines_[i + 2].operands, d_dst, d_src) ||
+        trim(d_dst) != "d" || trim(d_src) != "h") {
+        return false;
+    }
+    if (!split_ld(lines_[i + 3].operands, e_dst, e_src) ||
+        trim(e_dst) != "e" || trim(e_src) != "l") {
+        return false;
+    }
+    if (!is_modern_return_tail(lines_, i + 4))
+        return false;
+
+    lines_[i] = asm_line::parse("\tld\te, " + std::to_string(l_off) + "(ix)");
+    lines_[i + 1] = asm_line::parse("\tld\td, " + std::to_string(h_off) + "(ix)");
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 2),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 4));
+    return true;
+}
+
+bool z80_peep::rule_superopt_lowbyte_sum_return_direct(size_t i) {
+    if (i + 5 >= lines_.size())
+        return false;
+
+    for (size_t j = i; j <= i + 5; ++j) {
+        if (!lines_[j].label.empty())
+            return false;
+    }
+
+    std::string dst, src;
+    if (lines_[i].mnemonic != "ld" ||
+        !split_ld(lines_[i].operands, dst, src) ||
+        trim(dst) != "b" || !immediate_is(src, 0)) {
+        return false;
+    }
+
+    int addend = 0;
+    if (lines_[i + 1].mnemonic != "ld" ||
+        !split_ld(lines_[i + 1].operands, dst, src) ||
+        trim(dst) != "hl" || !parse_immediate_value(src, addend)) {
+        return false;
+    }
+
+    if (lines_[i + 2].mnemonic != "add" ||
+        !split_ld(lines_[i + 2].operands, dst, src) ||
+        trim(dst) != "hl" || trim(src) != "bc") {
+        return false;
+    }
+    if (lines_[i + 3].mnemonic != "add" ||
+        !split_ld(lines_[i + 3].operands, dst, src) ||
+        trim(dst) != "hl" || trim(src) != "de") {
+        return false;
+    }
+    if (lines_[i + 4].mnemonic != "ld" ||
+        !split_ld(lines_[i + 4].operands, dst, src) ||
+        trim(dst) != "a" || trim(src) != "l") {
+        return false;
+    }
+    if (!is_plain_ret(lines_[i + 5]))
+        return false;
+
+    lines_[i] = asm_line::parse("\tld\ta, e");
+    lines_[i + 1] = asm_line::parse("\tadd\ta, c");
+    lines_[i + 2] = asm_line::parse("\tadd\ta, " + imm8_text(addend));
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i + 3),
+                 lines_.begin() + static_cast<std::ptrdiff_t>(i + 5));
     return true;
 }
 
@@ -5756,13 +13395,6 @@ bool z80_peep::rule_push_pop_same_reg_span(size_t i) {
     return false;
 }
 
-bool z80_peep::rule_push_pair_exchange_span(size_t i) {
-    (void)i;
-    // Not safe in general for the same reason as rule_push_hl_pop_de(): the
-    // stack sequence preserves the source pair while ex de,hl swaps it away.
-    return false;
-}
-
 bool z80_peep::rule_push_pair_copy_span(size_t i) {
     if (i + 2 >= lines_.size())
         return false;
@@ -6048,6 +13680,66 @@ bool z80_peep::rule_ix_byte_store_reload(size_t i) {
     if (!parse_ix_ref(b_src, off_b)) return false;
     if (off_a != off_b) return false;
     lines_.erase(lines_.begin() + i + 1);
+    return true;
+}
+
+// ld N(ix),a; ld r,N(ix)  →  ld N(ix),a; ld r,a
+// Store byte to IX slot then immediately reload into another byte register.
+bool z80_peep::rule_ix_byte_store_forward(size_t i) {
+    if (i + 1 >= lines_.size()) return false;
+    auto &a = lines_[i];
+    auto &b = lines_[i + 1];
+    if (!b.label.empty()) return false;
+    if (a.mnemonic != "ld" || b.mnemonic != "ld") return false;
+
+    std::string a_dst, a_src, b_dst, b_src;
+    if (!split_ld(a.operands, a_dst, a_src)) return false;
+    if (!split_ld(b.operands, b_dst, b_src)) return false;
+    if (a_src != "a" || !is_reg8(b_dst) || b_dst == "a") return false;
+
+    int off_a, off_b;
+    if (!parse_ix_ref(a_dst, off_a)) return false;
+    if (!parse_ix_ref(b_src, off_b)) return false;
+    if (off_a != off_b) return false;
+
+    b.operands = b_dst + ", a";
+    return true;
+}
+
+bool z80_peep::rule_dead_temp_ix_store(size_t i) {
+    if (i >= lines_.size()) return false;
+    auto &line = lines_[i];
+    if (!line.label.empty() || line.mnemonic != "ld")
+        return false;
+
+    std::string dst, src;
+    if (!split_ld(line.operands, dst, src))
+        return false;
+
+    int offset = 0;
+    if (!parse_ix_ref(dst, offset))
+        return false;
+
+    int locals = 0;
+    int temp_frame = 0;
+    size_t prologue_index = 0;
+    if (!current_function_frame(lines_, i, locals, temp_frame, prologue_index))
+        return false;
+    if (!ix_offset_in_temp_frame(offset, locals, temp_frame))
+        return false;
+
+    src = trim(src);
+    if (!is_reg8(src) && !is_immediate_operand(src))
+        return false;
+
+    const size_t function_end = function_end_after_prologue(lines_,
+                                                            prologue_index);
+    if (ix_slot_read_in_function(lines_, prologue_index + 1, function_end,
+                                 offset, i)) {
+        return false;
+    }
+
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i));
     return true;
 }
 

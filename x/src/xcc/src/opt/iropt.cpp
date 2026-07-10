@@ -2894,11 +2894,14 @@ public:
 
             operand source = left_temp ? ic.left : ic.right;
             const int64_t other = left_temp ? ic.right.ival : ic.left.ival;
-            if ((ic.op == icode_op::NE && other == 0) ||
-                (ic.op == icode_op::EQ && other == 1))
+            // Only comparison against 0 is a valid boolean-truthiness fold:
+            //   `x != 0` <=> "x truthy",  `x == 0` <=> "x falsy".
+            // Folding `x == 1`/`x != 1` this way would assume x is already a
+            // 0/1 boolean; for a general int (e.g. a loop counter holding 7)
+            // it miscompiles `while (x != 1)` into a `while (x != 0)` guard.
+            if (ic.op == icode_op::NE && other == 0)
                 return std::make_pair(source, true);
-            if ((ic.op == icode_op::EQ && other == 0) ||
-                (ic.op == icode_op::NE && other == 1))
+            if (ic.op == icode_op::EQ && other == 0)
                 return std::make_pair(source, false);
             return std::nullopt;
         };

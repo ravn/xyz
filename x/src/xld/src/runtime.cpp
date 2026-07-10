@@ -23,6 +23,10 @@
 #include <windows.h>
 #endif
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
 namespace xld {
 
     static std::filesystem::path normalize_path(const std::filesystem::path& path)
@@ -49,6 +53,18 @@ namespace xld {
                     std::filesystem::path(std::string(path_buf.data(), len)));
             path_buf.resize(path_buf.size() * 2);
         }
+#elif defined(__APPLE__)
+        // macOS has no /proc; the kernel hands back the executable path via
+        // _NSGetExecutablePath.  Passing size 0 first makes it report the
+        // required buffer length, then we fetch the (possibly non-canonical)
+        // path and let normalize_path() resolve symlinks and `..`.
+        uint32_t size = 0;
+        _NSGetExecutablePath(nullptr, &size);
+        std::vector<char> path_buf(size);
+        if (_NSGetExecutablePath(path_buf.data(), &size) != 0)
+            return std::nullopt;
+        return normalize_path(
+            std::filesystem::path(std::string(path_buf.data())));
 #else
         auto proc_self = std::filesystem::read_symlink("/proc/self/exe", ec);
         if (!ec && !proc_self.empty())
